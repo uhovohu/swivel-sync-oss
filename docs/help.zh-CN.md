@@ -67,7 +67,7 @@ open "/Applications/Swivel Sync.app"
 
 **代码签名与更新说明**：
 
-- 构建脚本优先使用已配置的 Developer ID 证书签名；若未配置，则回退为临时签名（ad-hoc）。GitHub Releases 上的安装包为临时签名，首次打开时请右键点击 App 并选择「打开」。使用固定签名可在软件更新后保持钥匙串的 **始终允许** 授权。
+- 构建脚本优先使用已配置的 Developer ID 证书签名；若未配置，则回退为临时签名（ad-hoc）。GitHub Releases 上的安装包为临时签名、未经 Apple 公证，第一次打开会被系统拦下，解除方法见 [README 的「第一次打开：解除系统拦截」](../README.zh-CN.md#第一次打开解除系统拦截)；每次安装新版本后都要再做一次。使用固定签名可在软件更新后保持钥匙串的 **始终允许** 授权。
 - 软件没有自动更新功能，升级时请手动重新安装新版本。
 - 应用启动时会自动在 `~/.local/bin` 下创建命令行工具（`claude-usage`、`cli-usage`、`cpa-usage`、`api-usage`、`agy-account`、`agy-auto`）的符号链接；若该目录中已存在同名的非本软件文件，将保持原样不予覆盖。
 

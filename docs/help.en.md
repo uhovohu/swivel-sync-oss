@@ -67,7 +67,7 @@ You can also download a `.dmg` installer from GitHub Releases and drag `Swivel S
 
 **Code signing and updates**:
 
-- The build script signs with a Developer ID certificate if configured; otherwise it falls back to ad-hoc signing. Release downloads on GitHub are ad-hoc signed: on first launch, right-click the app and choose Open. A stable signature preserves macOS Keychain's **始终允许** (Always Allow) authorization across updates.
+- The build script signs with a Developer ID certificate if configured; otherwise it falls back to ad-hoc signing. Release downloads on GitHub are ad-hoc signed and not notarized, so macOS blocks the first launch; see [First launch: clearing the Gatekeeper block](../README.md#first-launch-clearing-the-gatekeeper-block) in the README, and repeat it after each new version. A stable signature preserves macOS Keychain's **始终允许** (Always Allow) authorization across updates.
 - There is no automatic updater; install newer versions manually.
 - On launch, Swivel Sync automatically creates symlinks in `~/.local/bin` for its command-line tools (`claude-usage`, `cli-usage`, `cpa-usage`, `api-usage`, `agy-account`, `agy-auto`). Existing unrelated files with those names are left untouched.
 
