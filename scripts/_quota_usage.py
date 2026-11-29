@@ -12,7 +12,8 @@ from pathlib import Path
 ROOT = Path.home() / "Library/Application Support/Swivel"
 APP = "Swivel Sync.app/Contents/MacOS/Swivel"
 SERVICES = {"codex": "Codex", "antigravity": "Antigravity", "gemini-web2api": "Gemini Web", "claude": "Claude", "xai": "xAI", "quick": "Quick"}
-API_SERVICES = {"ollama": "Ollama", "openAI": "OpenAI", "claudeGrant": "Claude", "deepseek": "DeepSeek", "gemini": "Gemini"}
+API_SERVICES = {"ollama": "Ollama", "openAI": "OpenAI", "claudeGrant": "Claude", "deepseek": "DeepSeek", "gemini": "Gemini",
+                "opencode": "OpenCode Go"}
 WINDOWS = {"five_hour": "5h", "weekly": "7d", "seven_day": "7d", "seven_day_fable": "Fable"}
 RANKS = {"five_hour": 0, "weekly": 1, "seven_day": 1, "seven_day_fable": 2}
 
@@ -151,6 +152,22 @@ def group_name(raw):
     return raw
 
 
+def quota_row(label, bucket, now):
+    remaining = bucket.get("remainingFraction")
+    if isinstance(remaining, (int, float)) and math.isfinite(remaining):
+        percent = f"{math.floor(max(0, min(1, 1 - remaining)) * 100 + 0.5)}%"
+    else:
+        percent = "—"
+    return label, percent, until(bucket.get("resetTime"), now)
+
+
+def print_quota_rows(rows, limited=()):
+    label_width = max([width(row[0]) for row in rows] + [5])
+    for label, percent, reset in rows:
+        status = "  限流中" if label in limited else ""
+        print(f"    {pad(label, label_width)}  {percent:>4}  重置 {reset}{status}")
+
+
 def subscription_output(data, sources, now, kind, quick_sources=()):
     lists = data.get("cpaLists", {})
     records = data.get("records", {})
@@ -211,15 +228,8 @@ def subscription_output(data, sources, now, kind, quick_sources=()):
                     label = WINDOWS.get(window, window) if kind in SERVICES else window
                     prefix = group_name(group.get("name", "")) if kind == "antigravity" else ""
                     label = " / ".join(filter(None, [prefix, label]))
-                    remaining = bucket.get("remainingFraction")
-                    if isinstance(remaining, (int, float)) and math.isfinite(remaining):
-                        percent = f"{math.floor(max(0, min(1, 1 - remaining)) * 100 + 0.5)}%"
-                    else:
-                        percent = "—"
-                    rows.append((label, percent, until(bucket.get("resetTime"), now)))
-            label_width = max([width(row[0]) for row in rows] + [5])
-            for label, percent, reset in rows:
-                print(f"    {pad(label, label_width)}  {percent:>4}  重置 {reset}")
+                    rows.append(quota_row(label, bucket, now))
+            print_quota_rows(rows)
             if kind == "codex" and record.get("resetCredits") is not None:
                 print(f"    可主动重置：{clean(record['resetCredits'])} 次")
             if kind == "xai" and record.get("fetchedAt") and all(not g.get("buckets") for g in record.get("groups") or []):
@@ -236,13 +246,40 @@ def number(value):
     return f"{value:.0f}" if value == round(value) else f"{value:.2f}"
 
 
+def opencode_output(accounts, records, now):
+    service = API_SERVICES["opencode"]
+    print(service)
+    for source in accounts:
+        record = records.get("api/" + source["id"], {})
+        name = clean(source.get("name") or service) or service
+        print(f"  {name}  {ago(record.get('fetchedAt'), now)}")
+        if record.get("error"):
+            print(f"    上次查询失败：{clean(record['error'])}")
+            continue
+        limited = set()
+        for cooldown in record.get("cooldowns") or []:
+            date = parse(cooldown.get("until"))
+            if date and date > now:
+                limited.add(cooldown.get("model"))
+        rows = [quota_row(bucket.get("window", ""), bucket, now)
+                for bucket in record.get("subscriptionWindows") or []]
+        print_quota_rows(rows, limited)
+
+
 def api_output(data, sources, now):
     records = data.get("records", {})
     if not sources:
-        sources = [{"id": key[4:]} for key in records if key.startswith("api/")]
+        sources = [{"id": key[4:], "kind": "opencode" if "subscriptionWindows" in record else ""}
+                   for key, record in records.items() if key.startswith("api/")]
     groups = {}
     for source in sources:
         groups.setdefault(source.get("kind", ""), []).append(source)
+    opencode = groups.pop("opencode", [])
+    if opencode:
+        opencode_output(opencode, records, now)
+        if not groups:
+            return
+        print()
     service_order = data.get("apiServiceOrder")
     if isinstance(service_order, list):
         ordered_groups = {kind: groups[kind] for kind in service_order

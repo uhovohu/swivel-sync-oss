@@ -124,7 +124,9 @@ final class CPAStore: ObservableObject {
                   record.fetchedAt != nil || record.error != nil else { continue }
             results[source.id] = APIBalance(balance: record.balance, allowance: record.allowance,
                                             expiresAt: record.expiresAt, error: record.error,
-                                            cpaCost: record.cpaCost ?? record.cpaTodayCost)
+                                            cpaCost: record.cpaCost ?? record.cpaTodayCost,
+                                            subscriptionWindows: record.subscriptionWindows ?? [],
+                                            cooldowns: record.cooldowns ?? [])
         }
         return results
     }
@@ -156,7 +158,16 @@ final class CPAStore: ObservableObject {
     }
 
     var oldestAPIQueryTime: Date? {
-        apiSources.compactMap { records.record(QuotaRecordStore.apiKey($0.id))?.fetchedAt }.min()
+        apiSources.filter { $0.kind != .opencode }
+            .compactMap { apiQueryTime(id: $0.id) }.min()
+    }
+
+    func apiQueryTime(id: String) -> Date? {
+        records.record(QuotaRecordStore.apiKey(id))?.fetchedAt
+    }
+
+    func isQueryingAPI(id: String) -> Bool {
+        querying.contains(QuotaRecordStore.apiKey(id))
     }
 
     var apiServiceKinds: [APIKind] {
@@ -518,7 +529,13 @@ final class CPAStore: ObservableObject {
         return started
     }
 
+    func refreshAPI(id: String) -> Bool {
+        guard let source = apiSources.first(where: { $0.id == id }) else { return false }
+        return refreshAPI(source)
+    }
+
     private func refreshAPI(_ source: APISource) -> Bool {
+        guard !isQueryingAPI(id: source.id) else { return false }
         let key = QuotaRecordStore.apiKey(source.id)
         let secret: String
         do { secret = source.kind.requiresSecret ? try secrets.secret(for: source.id) : "" }
@@ -547,6 +564,10 @@ final class CPAStore: ObservableObject {
                 record.expiresAt = result.expiresAt
                 if source.kind == .gemini { record.cpaCost = result.cpaCost }
                 else { record.cpaTodayCost = result.cpaCost }
+                if source.kind == .opencode {
+                    record.subscriptionWindows = result.subscriptionWindows
+                    record.cooldowns = result.cooldowns
+                }
             }
         }
         return true

@@ -6,21 +6,26 @@ struct APIPageView: View {
     let openSettings: () -> Void
 
     var body: some View {
+        let subscriptions = store.apiSources.filter { $0.kind == .opencode }
+        let groups = apiGroups
+        let results = store.apiResults
         QuotaPageScrollView(style: style) {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    Text("API 余额").font(style.groupFont).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text(store.oldestAPIQueryTime.map { QuotaRecordStore.clock($0) } ?? "—")
-                        .font(style.groupDetailFont)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .padding(.trailing, style.rightInset)
+                if !subscriptions.isEmpty {
+                    subscriptionSection(sources: subscriptions, results: results)
+                        .padding(.leading, style.leftMargin)
+                        .padding(.trailing, style.rightMargin)
                 }
-                .padding(.top, style.groupTop)
-                // Same gap as a CPA title to its first account.
-                .padding(.bottom, style.groupAccountsGap)
-
+                if !subscriptions.isEmpty && !groups.isEmpty {
+                    Divider()
+                        .padding(.horizontal, 12)
+                        .padding(.top, style.groupTop)
+                }
+                if !groups.isEmpty {
+                    balanceSection(groups: groups, results: results)
+                        .padding(.leading, style.leftMargin)
+                        .padding(.trailing, style.rightMargin)
+                }
                 if store.apiSources.isEmpty {
                     VStack(spacing: style.emptySpacing) {
                         Text("还没有配置 API").foregroundStyle(.secondary)
@@ -30,16 +35,70 @@ struct APIPageView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, style.emptyPadding)
                 }
-                VStack(alignment: .leading, spacing: style.accountGap) {
-                    ForEach(apiGroups) { group in
-                        APIServiceView(group: group, results: store.apiResults, style: style,
-                                       move: { store.moveAPIService(group.kind, delta: $0) })
-                    }
+            }
+            .padding(.bottom, style.groupTop)
+        }
+    }
+
+    private func subscriptionSection(sources: [APISource], results: [String: APIBalance]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionHeader("API 订阅", count: sources.count, time: sources.compactMap { store.apiQueryTime(id: $0.id) }.min())
+
+            VStack(alignment: .leading, spacing: style.accountGap) {
+                ForEach(sources) { source in
+                    let key = QuotaRecordStore.apiKey(source.id)
+                    CPAAccountView(account: subscriptionAccount(source: source, result: results[source.id]),
+                                   collapseKey: key, style: style, usageEnabled: true,
+                                   isQuerying: store.isQueryingAPI(id: source.id),
+                                   refresh: { store.refreshAPI(id: source.id) },
+                                   move: { moveSubscription(id: source.id, offset: $0) },
+                                   toggleUsage: nil)
                 }
             }
-            .padding(.leading, style.leftMargin)
-            .padding(.trailing, style.rightMargin)
-            .padding(.bottom, style.groupTop)
+        }
+    }
+
+    private func subscriptionAccount(source: APISource, result: APIBalance?) -> CPAAccountQuota {
+        let buckets = result?.subscriptionWindows ?? []
+        return CPAAccountQuota(id: source.id, kind: source.kind.rawValue, email: source.name, plan: "Go",
+                               groups: buckets.isEmpty ? [] : [CPAQuotaGroup(name: "", buckets: buckets)],
+                               error: result?.error, fetchedAt: store.apiQueryTime(id: source.id),
+                               cooldowns: result?.cooldowns ?? [])
+    }
+
+    private func moveSubscription(id: String, offset: Int) {
+        let sources = store.apiSources
+        let indices = sources.indices.filter { sources[$0].kind == .opencode }
+        guard let from = indices.firstIndex(where: { sources[$0].id == id }),
+              indices.indices.contains(from + offset) else { return }
+        try? store.moveAPI(id: id, offset: indices[from + offset] - indices[from])
+    }
+
+    /// Like a CPA group title: "N 账号 · HH:mm".
+    private func sectionHeader(_ title: String, count: Int, time: Date?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text(title).font(style.groupFont).foregroundStyle(.secondary).lineLimit(1)
+            Spacer(minLength: 0)
+            Text("\(count) 账号 · " + (time.map { QuotaRecordStore.clock($0) } ?? "—"))
+                .font(style.groupDetailFont)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.trailing, style.rightInset)
+        }
+        .padding(.top, style.groupTop)
+        .padding(.bottom, style.groupAccountsGap)
+    }
+
+    private func balanceSection(groups: [APIServiceGroup], results: [String: APIBalance]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionHeader("API 余额", count: groups.reduce(0) { $0 + $1.sources.count }, time: store.oldestAPIQueryTime)
+
+            VStack(alignment: .leading, spacing: style.accountGap) {
+                ForEach(groups) { group in
+                    APIServiceView(group: group, results: results, style: style,
+                                   move: { store.moveAPIService(group.kind, delta: $0) })
+                }
+            }
         }
     }
 

@@ -64,4 +64,15 @@ struct APIServiceOrderTests {
         #expect(file.apiServiceOrder == [])
         #expect(file.orderedAPIServiceKinds(in: []).isEmpty)
     }
+
+    @Test func openCodeDoesNotParticipateInBalanceServiceOrdering() {
+        let mixed = [APISource(id: "go", kind: .opencode, name: "Go")] + sources
+        var file = QuotaRecordFile(apiServiceOrder: ["openAI", "opencode", "deepseek", "ollama"])
+
+        #expect(file.orderedAPIServiceKinds(in: mixed) == [.openAI, .deepseek, .ollama])
+        file.moveAPIService(.opencode, delta: -1, in: mixed)
+        #expect(file.apiServiceOrder == ["openAI", "opencode", "deepseek", "ollama"])
+        file.moveAPIService(.deepseek, delta: -1, in: mixed)
+        #expect(file.apiServiceOrder == ["deepseek", "openAI", "ollama"])
+    }
 }

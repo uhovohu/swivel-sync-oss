@@ -262,7 +262,11 @@ The **CPA** page displays subscription account quotas fetched through configured
 
 ## 7. API Page
 
-The **API** page displays API balances separately under the **API 余额** (API Balances) header, with the oldest successful query time across all configured API entries on the right (`—` if none have been fetched).
+The **API** page has two parts: the progress-bar section on top shows subscription quotas measured in percent (currently **OpenCode Go**); the balance section below shows API account balances and grant remainders. A part with nothing configured is hidden, and a divider separates them when both are present.
+
+- **OpenCode Go (progress-bar section)**: Queries `https://opencode.ai/inference/go/v1/usage` and shows three rows per entry, `5h` (5-hour window), `7d` (weekly, resets Monday 00:00 UTC) and `1M` (monthly, resets on the renewal day), styled like the CPA page's subscription quotas: bar, used percentage and reset countdown. A rate-limited window shows an orange **限流中** (Rate limited) in place of its countdown. An invalid key shows **密钥无效** (Invalid key); no Go subscription, or a key outside its scope, shows **没有 Go 订阅，或密钥不在覆盖范围**. The account balance (credits) has no public API and is not shown.
+
+The balance section sits under the **API 余额** (API Balances) header, with the oldest successful query time across all configured API entries on the right (`—` if none have been fetched).
 
 - **Service grouping**: Entries are grouped under short service titles: **Ollama**, **OpenAI**, **Claude**, **DeepSeek**, and **Gemini** (a heading is shown even for a single account). Hovering over a service block highlights the entire block and reveals the collapse chevron and **…** menu (**上移** (Move Up) / **下移** (Move Down)) to reorder service groups locally (accounts within each group follow their order in API Settings).
 - **Row display**: Shows account name (falling back to the service name if empty), balance, and expiry countdown. Individual API rows have no separate refresh button or query time; the top refresh button queries all configured API balances (including collapsed groups).
@@ -344,7 +348,7 @@ Opened via **通用设置…** (General Settings…) in the gear menu.
 
 - **API 余额** (API Balances) list: Shows name, details (provider type, last 4 key characters or **未读取密钥** (Key not read), grant schedule, or selected CPA upstream count for Gemini), status, and actions (**上移** (Move Up), **下移** (Move Down), **编辑…** (Edit…), **删除** (Delete)).
 - **添加 API…** (Add API…) / **编辑 API** (Edit API) form:
-  - **类型** (Type): `Ollama`, `DeepSeek`, `OpenAI 赠额` (OpenAI Grant), `Claude 赠额` (Claude Grant), `Gemini`.
+  - **类型** (Type): `Ollama`, `DeepSeek`, `OpenAI 赠额` (OpenAI Grant), `Claude 赠额` (Claude Grant), `Gemini`, `OpenCode Go`. OpenCode Go needs only a name and a key (a personal API key or a workspace service-account key created in the OpenCode Console).
   - **名称** (Name): Required.
   - **API 密钥** (API Key) / **管理员密钥** (Admin Key): Required for non-Gemini types (stored in Keychain). Grants require a read-only organization admin key.
   - **每月 N 号发放** (Monthly grant day, 1–28) and **每期金额（USD）** (Grant amount in USD, > 0): Shown for OpenAI and Claude grants.
@@ -444,7 +448,7 @@ The app executable supports importing or updating CPA, Quick, and API settings a
 ```text
 <secret-producing command> | "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key cpa <name> [https://address]
 <secret-producing command> | "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key quick <name> <https://query-address>
-<secret-producing command> | "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key api <ollama|deepseek|openai|claude> <name> [--day N] [--amount X] [--cpa-upstream <name>]
+<secret-producing command> | "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key api <ollama|deepseek|openai|claude|opencode> <name> [--day N] [--amount X] [--cpa-upstream <name>]
 "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key api gemini <name> [--balance X] [--expires YYYY-MM-DD] [--cpa-upstream <name>]
 ```
 

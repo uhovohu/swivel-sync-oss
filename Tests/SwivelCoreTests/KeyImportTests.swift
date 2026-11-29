@@ -13,6 +13,7 @@ struct KeyImportTests {
 
     @Test func parsesPlainAPIAndCPA() throws {
         #expect(try KeyImport.parse(["api", "OLLAMA", "Ollama"]) == .api(kind: .ollama, name: "Ollama", day: nil, amount: nil))
+        #expect(try KeyImport.parse(["api", "opencode", "OpenCode Go"]) == .api(kind: .opencode, name: "OpenCode Go", day: nil, amount: nil))
         #expect(try KeyImport.parse(["cpa", "TCS", "https://tcs.example"]) == .cpa(name: "TCS", url: "https://tcs.example"))
         #expect(try KeyImport.parse(["cpa", "TCS"]) == .cpa(name: "TCS", url: nil))
     }

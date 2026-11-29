@@ -262,7 +262,11 @@ open "/Applications/Swivel Sync.app"
 
 ## 7. API 页
 
-**API** 页专门展示各服务商的 API 账户余额或赠额剩余，标题行左侧为 **API 余额**，右侧显示所有已配置 API 中最旧的一次成功查询时间（无记录时显示 `—`）。
+**API** 页分上下两块：上面是进度条区，显示按百分比计量的订阅额度（目前为 **OpenCode Go**）；下面是余额区，显示各服务商的 API 账户余额或赠额剩余。哪一块没有配置就整块不显示，两块都有时中间以分隔线隔开。
+
+- **OpenCode Go（进度条区）**：查询 `https://opencode.ai/inference/go/v1/usage`，每个条目显示 `5h`（5 小时窗口）、`7d`（每周，周一 00:00 UTC 重置）、`1M`（每月，续费日重置）三行，样式与 CPA 页订阅额度一致：进度条、已用百分比与重置倒计时。某个窗口被限流时，该行倒计时位置显示橙色「限流中」。密钥无效显示「密钥无效」，没有 Go 订阅或密钥不在覆盖范围显示「没有 Go 订阅，或密钥不在覆盖范围」。账户余额（credits）没有公开接口，不显示。
+
+余额区标题行左侧为 **API 余额**，右侧显示所有已配置 API 中最旧的一次成功查询时间（无记录时显示 `—`）。
 
 - **按服务商分组**：统一使用简短服务名分组显示，包括 **Ollama**、**OpenAI**、**Claude**、**DeepSeek**、**Gemini**（即便某服务下只有一个账号也保留服务标题）。默认按配置中首次出现的顺序排列；鼠标移至某服务块上可整体高亮，标题右侧出现折叠按钮与「…」菜单（**上移** / **下移**），用于在本机调整服务块之间的上下顺序（同服务内的账号顺序遵循「API 设置」中的排列）。
 - **单行显示**：每行显示账号名称（未填时显示服务名）、余额及到期倒计时，不设单行刷新按钮或单行时间（点击顶部刷新按钮会一次性刷新全部已配置 API，包括已折叠的服务块）。
@@ -353,7 +357,7 @@ Swivel Sync 内置的同步引擎在参与同步的各账号（及可选的 `Cla
 
 - **API 余额列表**：每行显示名称、详情（服务类型、密钥尾号 4 位或 **未读取密钥**；赠额类型附带发放日与金额；Gemini 显示已选 CPA 上游条数）、连接状态与操作按钮（**上移**、**下移**、**编辑…**、**删除**）。
 - **添加 API…** / **编辑 API** 表单：
-  - **类型**：可选 `Ollama`、`DeepSeek`、`OpenAI 赠额`、`Claude 赠额`、`Gemini`。
+  - **类型**：可选 `Ollama`、`DeepSeek`、`OpenAI 赠额`、`Claude 赠额`、`Gemini`、`OpenCode Go`。OpenCode Go 只需填写名称与密钥（OpenCode Console 中建立的个人 API 密钥或工作区服务账号密钥）。
   - **名称**：必填，显示在 API 页对应服务分组下。
   - **API 密钥** / **管理员密钥**（非 Gemini 类型必填）：Ollama 与 DeepSeek 填写 API 密钥；OpenAI 赠额与 Claude 赠额填写具备组织费用报表只读权限的管理员密钥。密钥保存在 Mac 钥匙串中。
   - **每月 N 号发放**（1–28）与 **每期金额（USD）**（大于 0）：仅 **OpenAI 赠额** 与 **Claude 赠额** 显示。
@@ -457,7 +461,7 @@ Swivel Sync 在启动时还会将 `agy-account` 与 `agy-auto` 链接至 `~/.loc
 ```text
 <输出密钥的命令> | "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key cpa <名称> [https://地址]
 <输出密钥的命令> | "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key quick <名称> <https://查询地址>
-<输出密钥的命令> | "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key api <ollama|deepseek|openai|claude> <名称> [--day N] [--amount X] [--cpa-upstream <上游名>]
+<输出密钥的命令> | "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key api <ollama|deepseek|openai|claude|opencode> <名称> [--day N] [--amount X] [--cpa-upstream <上游名>]
 "/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --set-key api gemini <名称> [--balance X] [--expires YYYY-MM-DD] [--cpa-upstream <上游名>]
 ```
 

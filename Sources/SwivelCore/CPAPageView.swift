@@ -77,7 +77,11 @@ struct CPAPageView: View {
                     // A line between one CPA and the next; each CPA is then
                     // laid out the same way (title, then its accounts).
                     if group.id != groups.first?.id {
-                        Divider().padding(.top, style.groupTop)
+                        // 12 pt from the popover edges, like every other divider in the panel.
+                        Divider()
+                            .padding(.leading, 12 - style.leftMargin)
+                            .padding(.trailing, 12 - style.rightMargin)
+                            .padding(.top, style.groupTop)
                     }
                     quotaGroup(group)
                 }
@@ -130,7 +134,7 @@ struct CPAPageView: View {
     }
 }
 
-private struct CPAAccountView: View {
+struct CPAAccountView: View {
     let account: CPAAccountQuota
     let collapseKey: String
     let style: CPAStyle
@@ -146,6 +150,7 @@ private struct CPAAccountView: View {
     private var collapsed: Bool { CollapsedIDs.contains(collapsedRaw, collapseKey) }
     private var isAntigravity: Bool { account.kind.lowercased() == "antigravity" }
     private var isQuick: Bool { account.kind == "quick" }
+    private var showsResetAtZero: Bool { isQuick || account.kind == "opencode" }
     private var serviceName: String {
         switch account.kind.lowercased() {
         case "codex": return "Codex"
@@ -154,6 +159,7 @@ private struct CPAAccountView: View {
         case "xai": return "xAI"
         case "gemini-web2api": return "Gemini Web"
         case "quick": return "Quick"
+        case "opencode": return "OpenCode"
         default: return account.kind
         }
     }
@@ -198,12 +204,14 @@ private struct CPAAccountView: View {
                                 .padding(.top, style.subgroupTop)
                         }
                         ForEach(Array(orderedBuckets(group.buckets).enumerated()), id: \.offset) { _, bucket in
-                            quotaRow(bucket)
+                            QuotaBucketRow(bucket: bucket, label: label(bucket.window), style: style,
+                                           showsResetAtZero: showsResetAtZero)
                         }
                     }
-                    if isQuick, let cooldown = account.cooldowns.first {
+                    if showsResetAtZero, !account.cooldowns.isEmpty {
+                        let cooldowns = isQuick ? account.cooldowns.prefix(1) : account.cooldowns[...]
                         TimelineView(.everyMinute) { context in
-                            if cooldown.until > context.date {
+                            ForEach(cooldowns.filter { $0.until > context.date }, id: \.model) { cooldown in
                                 let minutes = Int(ceil(cooldown.until.timeIntervalSince(context.date) / 60))
                                 Text("冷却：\(cooldown.model) 到 \(QuotaRecordStore.clock(cooldown.until))（还有 \(minutes) 分钟）")
                                     .font(style.detailFont).foregroundStyle(.secondary)
@@ -253,7 +261,7 @@ private struct CPAAccountView: View {
                 }
                 .buttonStyle(.plain)
                 .help(collapsed ? "展开" : "收起")
-                if toggleUsage != nil { manageMenu }
+                if move != nil || toggleUsage != nil { manageMenu }
             }
             .frame(width: style.rowManagementWidth, height: style.chevronHeight, alignment: .trailing)
         }
@@ -313,14 +321,21 @@ private struct CPAAccountView: View {
         default: return window
         }
     }
+}
 
-    private func quotaRow(_ bucket: CPAQuotaBucket) -> some View {
+struct QuotaBucketRow: View {
+    let bucket: CPAQuotaBucket
+    let label: String
+    let style: CPAStyle
+    let showsResetAtZero: Bool
+
+    var body: some View {
         let usage = bucket.remainingFraction.map { max(0, min(1, 1 - $0)) }
         let percent = usage.map { Int(($0 * 100).rounded()) }
         let color = usage.map { UsageFormatting.usageColor($0) } ?? Color.secondary
-        let reset = bucket.resetTime.map { UsageFormatting.shortResetDelta(to: $0) }
-        return HStack(spacing: 0) {
-            Text(label(bucket.window))
+        let showsReset = showsResetAtZero || (percent ?? 0) != 0
+        HStack(spacing: 0) {
+            Text(label)
                 .font(bucket.window == "seven_day_fable" ? style.fableFont : style.labelFont)
                 .foregroundStyle(.secondary)
                 .fixedSize()
@@ -341,7 +356,7 @@ private struct CPAAccountView: View {
                 .fixedSize()
                 .frame(width: style.percentWidth, alignment: .trailing)   // same as the Claude page
                 .padding(.trailing, style.columnGap)
-            Text(isQuick || (percent ?? 0) != 0 ? reset ?? "" : "")
+            Text(showsReset ? resetText : "")
                 .font(style.countdownFont)
                 .monospacedDigit()
                 .lineLimit(1)
@@ -349,5 +364,9 @@ private struct CPAAccountView: View {
             Spacer(minLength: 0)
         }
         .frame(height: style.rowHeight)
+    }
+
+    private var resetText: String {
+        bucket.resetTime.map { UsageFormatting.shortResetDelta(to: $0) } ?? ""
     }
 }

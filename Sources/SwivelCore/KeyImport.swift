@@ -6,7 +6,7 @@ import notify
 /// argument, so it is not shown, not kept in shell history and not put on the
 /// clipboard; everything that is not secret is given as arguments.
 ///
-///     … | Swivel --set-key api <ollama|deepseek|openai|claude> <名称> [--day N] [--amount X] [--cpa-upstream <上游名>]
+///     … | Swivel --set-key api <ollama|deepseek|openai|claude|opencode> <名称> [--day N] [--amount X] [--cpa-upstream <上游名>]
 ///     Swivel --set-key api gemini <名称> [--balance X] [--expires YYYY-MM-DD] [--cpa-upstream <上游名>]
 ///     … | Swivel --set-key cpa <名称> [https://地址]
 ///     … | Swivel --set-key quick <名称> <https://查询地址>
@@ -37,7 +37,7 @@ enum KeyImport {
 
     nonisolated static let usage = """
     用法：
-      … | Swivel --set-key api <ollama|deepseek|openai|claude> <名称> [--day 每月发放日] [--amount 每期金额] [--cpa-upstream 上游名]
+      … | Swivel --set-key api <ollama|deepseek|openai|claude|opencode> <名称> [--day 每月发放日] [--amount 每期金额] [--cpa-upstream 上游名]
       Swivel --set-key api gemini <名称> [--balance 美元余额] [--expires YYYY-MM-DD] [--cpa-upstream 上游名]
       … | Swivel --set-key cpa <名称> [https://地址]
       … | Swivel --set-key quick <名称> <https://查询地址>
@@ -68,7 +68,8 @@ enum KeyImport {
         case "api":
             guard positional.count == 3 else { throw UsageError(usage) }
             let kinds: [String: APIKind] = ["ollama": .ollama, "deepseek": .deepseek,
-                                            "openai": .openAI, "claude": .claudeGrant, "gemini": .gemini]
+                                            "openai": .openAI, "claude": .claudeGrant, "gemini": .gemini,
+                                            "opencode": .opencode]
             guard let kind = kinds[positional[1].lowercased()] else { throw UsageError(usage) }
             let cpaUpstream = options["--cpa-upstream"]
             if kind == .gemini {

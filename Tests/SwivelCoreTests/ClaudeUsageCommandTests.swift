@@ -143,6 +143,47 @@ struct ClaudeUsageCommandTests {
         """)
     }
 
+    @Test func apiOutputDisplaysOpenCodeWindowsBeforeBalances() throws {
+        try python("""
+        now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+        sources = [
+            {"id": "deep", "kind": "deepseek", "name": "Balance"},
+            {"id": "go", "kind": "opencode", "name": "Go Account"},
+            {"id": "bad", "kind": "opencode", "name": "Invalid Account"}]
+        reset = "2026-11-29T15:00:00Z"
+        data = {"apiServiceOrder": ["deepseek", "opencode"], "records": {
+            "api/deep": {"balance": 10, "fetchedAt": "2026-11-29T12:00:00Z"},
+            "api/go": {
+                "fetchedAt": "2026-11-29T12:00:00Z",
+                "subscriptionWindows": [
+                    {"window": "5h", "remainingFraction": 0, "resetTime": reset},
+                    {"window": "7d", "remainingFraction": 0.75, "resetTime": "2026-12-06T12:00:00Z"},
+                    {"window": "1M", "remainingFraction": 1, "resetTime": "2026-12-29T12:00:00Z"}],
+                "cooldowns": [
+                    {"model": "5h", "until": reset},
+                    {"model": "7d", "until": "2026-11-29T11:00:00Z"}]},
+            "api/bad": {"error": "密钥无效"}}}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            g["api_output"](data, sources, now)
+        lines = output.getvalue().splitlines()
+        assert lines == [
+            "OpenCode Go",
+            "  Go Account  刚刚",
+            "    5h     100%  重置 3h  限流中",
+            "    7d      25%  重置 7d",
+            "    1M       0%  重置 30d",
+            "  Invalid Account  尚未查询",
+            "    上次查询失败：密钥无效",
+            "",
+            "API 余额",
+            "",
+            "DeepSeek",
+            "  Balance  ¥10  到期 —  刚刚"], lines
+        assert not notifications
+        """)
+    }
+
     @Test func disabledAccountsShowOffMarkerAtEndOfLine() throws {
         try python("""
         now = datetime(2026, 11, 18, 2, 0, tzinfo=timezone.utc)

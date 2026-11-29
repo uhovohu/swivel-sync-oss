@@ -20,7 +20,7 @@ struct QuotaRecord: Codable, Equatable {
     var overageActive: Bool?
     /// Codex: rate-limit resets the account can still redeem.
     var resetCredits: Int?
-    /// Forwarder or Quick session cooldowns.
+    /// Forwarder or Quick session cooldowns, or rate-limited OpenCode Go windows.
     var cooldowns: [CPACooldown]?
 
     // API balances.
@@ -29,6 +29,8 @@ struct QuotaRecord: Codable, Equatable {
     var expiresAt: Date?
     var cpaTodayCost: Double?
     var cpaCost: Double?
+    /// OpenCode Go's rolling/weekly/monthly windows, shown as progress bars.
+    var subscriptionWindows: [CPAQuotaBucket]?
 
     mutating func acceptQuota(_ data: CPAQuotaData) {
         fetchedAt = Date()
@@ -146,7 +148,7 @@ struct QuotaRecordFile: Codable, Equatable {
     }
 
     func orderedAPIServiceKinds(in sources: [APISource]) -> [APIKind] {
-        let available = Set(sources.map(\.kind))
+        let available = Set(sources.map(\.kind)).subtracting([.opencode])
         var seen: Set<APIKind> = []
         return ((apiServiceOrder ?? []).compactMap(APIKind.init(rawValue:)) + sources.map(\.kind))
             .filter { available.contains($0) && seen.insert($0).inserted }

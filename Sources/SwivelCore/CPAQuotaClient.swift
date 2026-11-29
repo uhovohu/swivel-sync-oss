@@ -19,6 +19,7 @@ enum APIKind: String, Codable, CaseIterable, Sendable {
     case openAI
     case claudeGrant
     case gemini
+    case opencode
 
     var requiresSecret: Bool { self != .gemini }
     var supportsCPABilling: Bool { self == .openAI || self == .claudeGrant || self == .gemini }
@@ -30,6 +31,7 @@ enum APIKind: String, Codable, CaseIterable, Sendable {
         case .openAI: return "OpenAI 赠额"
         case .claudeGrant: return "Claude 赠额"
         case .gemini: return "Gemini"
+        case .opencode: return "OpenCode Go"
         }
     }
 }
@@ -175,6 +177,9 @@ struct APIBalance: Sendable {
     var expiresAt: Date? = nil
     var error: String? = nil
     var cpaCost: Double? = nil
+    /// OpenCode Go's rolling/weekly/monthly windows, shown as progress bars.
+    var subscriptionWindows: [CPAQuotaBucket] = []
+    var cooldowns: [CPACooldown] = []
 }
 
 /// One entry of a CPA's auth-files list, with what a quota query needs.
@@ -366,10 +371,43 @@ final class CPAQuotaClient: @unchecked Sendable {
                 }
                 let cost = try await cpaCost(cpaSources, refs: source.cpaBilling, start: start, end: now)
                 return APIBalance(balance: balance - cost, expiresAt: source.expiryEnd, cpaCost: cost)
+            case .opencode:
+                return try await opencodeBalance(secret: secret)
             }
         } catch {
             return APIBalance(error: error.localizedDescription)
         }
+    }
+
+    /// OpenCode Go: `usage.rolling/weekly/monthly`, each `{status, percent, resetsAt}`.
+    /// `percent` is used%; `status` "rate-limited" marks that window as cooling down.
+    private func opencodeBalance(secret: String) async throws -> APIBalance {
+        guard !secret.isEmpty else { throw QueryError.missingSecret }
+        var request = URLRequest(url: URL(string: "https://opencode.ai/inference/go/v1/usage")!, timeoutInterval: 20)
+        request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+        request.setValue("SwivelSync", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let json: [String: Any]
+        do {
+            json = try await send(request, isCPA: false)
+        } catch QueryError.http(401, false) {
+            throw QueryError.opencodeInvalidKey
+        } catch QueryError.http(403, false) {
+            throw QueryError.opencodeNoEntitlement
+        }
+        guard let usage = dictionary(json["usage"]) else { throw QueryError.invalidResponse }
+        let labels = [("5h", "rolling"), ("7d", "weekly"), ("1M", "monthly")]
+        var windows: [CPAQuotaBucket] = []
+        var cooldowns: [CPACooldown] = []
+        for (label, key) in labels {
+            guard let window = dictionary(usage[key]), let percent = number(window["percent"]) else {
+                throw QueryError.invalidResponse
+            }
+            let reset = date(window["resetsAt"])
+            windows.append(CPAQuotaBucket(window: label, remainingFraction: remaining(usedPercent: percent), resetTime: reset))
+            if string(window["status"]) == "rate-limited", let reset { cooldowns.append(CPACooldown(model: label, until: reset)) }
+        }
+        return APIBalance(subscriptionWindows: windows, cooldowns: cooldowns)
     }
 
     func testAPIConnection(source: APISource, secret: String) async -> String? {
@@ -1065,6 +1103,8 @@ final class CPAQuotaClient: @unchecked Sendable {
         case upstream(Int)
         case missingProject
         case unsupportedKind
+        case opencodeInvalidKey
+        case opencodeNoEntitlement
 
         var errorDescription: String? {
             switch self {
@@ -1088,6 +1128,8 @@ final class CPAQuotaClient: @unchecked Sendable {
                 return "官方返回 HTTP \(status)"
             case .missingProject: return "账号文件里没有 project_id，查不了额度"
             case .unsupportedKind: return "暂不支持查询这类账号的额度"
+            case .opencodeInvalidKey: return "密钥无效"
+            case .opencodeNoEntitlement: return "没有 Go 订阅，或密钥不在覆盖范围"
             }
         }
     }
