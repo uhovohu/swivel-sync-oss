@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""agy with several Google accounts at once.
+
+Each account lives in its own home, ~/.agy-homes/<name>, with its own login
+keychain: agy keeps its login in the keychain item gemini/antigravity and
+reads it through /usr/bin/security, which follows $HOME. Everything else in
+that home links back to the real one (git, ssh, gh, ~/.gemini/config ...),
+so only the login and agy's own conversations stay per account.
+
+  agy-account add <name>    create the account's home, then sign in
+  agy-account list          accounts and the Google account each is signed in to
+  agy-account login <name>  sign in without a terminal (Swivel's settings window)
+  agy-<name> [agy args]     run agy as that account
+  agy-auto [agy args]       run agy as the account with the most quota left
+                            for the --model's group (from Swivel's CLI page),
+                            among the accounts that offer that model
+"""
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = HOME / ".agy-homes"
+BIN = HOME / ".local/bin"
+AGY = BIN / "agy"
+RECORDS = HOME / "Library/Application Support/Swivel/quota-records.json"
+
+# Per-account entries; every other entry at these levels links to the real one.
+OWN = {
+    "": {".gemini", "Library", ".agy-homes"},
+    "Library": {"Keychains", "Preferences", "Application Support"},
+    "Library/Application Support": {"antigravity"},
+    ".gemini": {"antigravity-cli"},
+}
+
+
+def die(message):
+    sys.exit(f"agy-account: {message}")
+
+
+def accounts():
+    if not ROOT.is_dir():
+        return []
+    return sorted(p.name for p in ROOT.iterdir() if (p / "Library/Keychains/login.keychain-db").exists())
+
+
+def security(home, *args):
+    env = dict(os.environ, HOME=str(home))
+    return subprocess.run(["/usr/bin/security", *args], env=env, capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL)
+
+
+def unlock(home):
+    """The account keychain's password is empty, and macOS locks it on every
+    restart; unlocking first keeps `security` (and agy) from asking for it."""
+    keychain = home / "Library/Keychains/login.keychain-db"
+    if keychain.exists():
+        security(home, "unlock-keychain", "-p", "", str(keychain))
+
+
+def email(home):
+    unlock(home)
+    raw = security(home, "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w").stdout.strip()
+    if raw.startswith("go-keyring-base64:"):
+        raw = base64.b64decode(raw.split(":", 1)[1]).decode()
+    try:
+        return json.loads(raw).get("id_token_email")
+    except ValueError:
+        return None
+
+
+def link_environment(home):
+    """Link whatever the real home has and the account home lacks."""
+    for sub, own in OWN.items():
+        real, mine = HOME / sub, home / sub
+        mine.mkdir(parents=True, exist_ok=True)
+        for entry in real.iterdir():
+            target = mine / entry.name
+            if entry.name in own or target.exists() or target.is_symlink():
+                continue
+            target.symlink_to(entry)
+
+
+def run(name, args):
+    home = ROOT / name
+    if name not in accounts():
+        die(f"没有叫 {name} 的账号，先运行 agy-account add {name}")
+    link_environment(home)
+    unlock(home)
+    os.execve(str(AGY), [str(AGY), *args], dict(os.environ, HOME=str(home)))
+
+
+def create(name):
+    """Make the account's home with its own login keychain; nothing if it exists."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) or name in {"account", "auto"}:
+        die("账号名只用小写字母、数字、- 和 _")
+    home = ROOT / name
+    keychain = home / "Library/Keychains/login.keychain-db"
+    if not keychain.exists():
+        keychain.parent.mkdir(parents=True, exist_ok=True)
+        ROOT.chmod(0o700)
+        for args in (["create-keychain", "-p", "", str(keychain)],
+                     ["set-keychain-settings", str(keychain)],
+                     ["list-keychains", "-d", "user", "-s", str(keychain)],
+                     ["default-keychain", "-d", "user", "-s", str(keychain)]):
+            result = security(home, *args)
+            if result.returncode:
+                die(result.stderr.strip())
+    command = BIN / f"agy-{name}"
+    if not command.exists() and not command.is_symlink():
+        command.symlink_to(Path(__file__).resolve())
+    link_environment(home)
+    return home
+
+
+def add(name):
+    if (ROOT / name).exists():
+        die(f"{ROOT / name} 已存在")
+    home = create(name)
+    print(f"已建好 {home}，现在登录这个号（选 Google OAuth，浏览器登录后把授权码粘贴回来）")
+    run(name, [])
+
+
+def login(name):
+    """Sign in without a terminal, for Swivel's settings window.
+
+    Runs agy's own sign-in in a pseudo-terminal. Prints "URL <address>" for
+    reopening the browser (agy opens it itself), takes the authorization
+    code as a line on stdin, and ends with "OK <email>" once the login is in
+    the account's keychain. Closing stdin cancels."""
+    import pty
+    import select
+    import signal
+    home = create(name)
+    unlock(home)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(str(AGY), [str(AGY)], dict(os.environ, HOME=str(home), TERM="xterm-256color"))
+    screen, url, chose, deadline = b"", None, False, time.time() + 900
+    try:
+        while time.time() < deadline:
+            ready, _, _ = select.select([fd, sys.stdin], [], [], 1)
+            if fd in ready:
+                try:
+                    screen += os.read(fd, 65536)
+                except OSError:
+                    break   # agy exited
+            if sys.stdin in ready:
+                line = sys.stdin.readline()
+                if not line:
+                    print("FAIL", "已取消", flush=True)
+                    sys.exit(1)
+                if line.strip():
+                    os.write(fd, line.strip().encode() + b"\r")
+            if not chose and b"login method" in screen:
+                os.write(fd, b"\r")   # the first choice: Google OAuth
+                chose = True
+            if url is None:
+                # agy prints the address as a terminal hyperlink, whole.
+                found = re.search(rb"\x1b\]8;[^;]*;(https://accounts\.google\.com/[^\x07\x1b]+)", screen)
+                if found:
+                    url = found.group(1).decode()
+                    print("URL", url, flush=True)
+            signed_in = email(home)
+            if signed_in:
+                print("OK", signed_in, flush=True)
+                return
+        print("FAIL", "登录超时" if time.time() >= deadline else "agy 已退出", flush=True)
+        sys.exit(1)
+    finally:
+        os.kill(pid, signal.SIGTERM)
+
+
+def list_accounts():
+    for name in accounts():
+        print(f"agy-{name}\t{email(ROOT / name) or '未登录'}")
+
+
+def models(name):
+    """The model names this account offers, cached for a day; None when agy can't say."""
+    home = ROOT / name
+    cache = home / ".agy-models"
+    try:
+        if time.time() - cache.stat().st_mtime < 86400:
+            return set(cache.read_text().split())
+    except OSError:
+        pass
+    link_environment(home)
+    unlock(home)
+    result = subprocess.run([str(AGY), "models"], env=dict(os.environ, HOME=str(home)),
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    names = {line.split("\t", 1)[0] for line in result.stdout.splitlines() if "\t" in line}
+    if result.returncode or not names:
+        return None
+    cache.write_text("\n".join(sorted(names)) + "\n")
+    return names
+
+
+def remaining(record, group):
+    """The tightest window of the group, or None when nothing usable is stored."""
+    if record.get("error") and not record.get("groups"):
+        return None
+    for g in record.get("groups") or []:
+        if group in g.get("name", "").lower():
+            fractions = [b.get("remainingFraction") for b in g.get("buckets", [])]
+            fractions = [f for f in fractions if isinstance(f, (int, float))]
+            return min(fractions) if fractions else None
+    return None
+
+
+def auto(args):
+    # A home holding a .paused file (e.g. a suspended account) is never picked.
+    names = [n for n in accounts() if not (ROOT / n / ".paused").exists()]
+    if not names:
+        die("没有可用的号（都没登录或都标了 .paused），先运行 agy-account add <名字>")
+    model = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    model = model or next((a.split("=", 1)[1] for a in args if a.startswith("--model=")), "")
+    group = "claude" if re.search(r"claude|gpt", model, re.I) else "gemini"
+    if model:
+        offered = {n: models(n) for n in names}
+        # An account agy couldn't list stays in; only a known "no" drops it.
+        names = [n for n in names if offered[n] is None or model in offered[n]]
+        if not names:
+            die(f"没有哪个号能用 {model}，各号的模型用 agy-<号名> models 查")
+    # Ask Swivel to refresh the CLI page (it skips accounts queried in the last 3 minutes).
+    subprocess.run([str(BIN / "cli-usage")], capture_output=True)
+    try:
+        records = json.loads(RECORDS.read_text()).get("records", {})
+    except (OSError, ValueError):
+        records = {}
+    scored = [(remaining(records.get(f"local/agy:{n}", {}), group), n) for n in names]
+    known = [s for s in scored if s[0] is not None]
+    name = max(known)[1] if known else names[0]
+    left = dict((n, s) for s, n in scored)[name]
+    print(f"agy-auto: 用 {name}（{group} 组剩 {'未知' if left is None else f'{left:.0%}'}）", file=sys.stderr)
+    run(name, args)
+
+
+def main():
+    command = Path(sys.argv[0]).name
+    args = sys.argv[1:]
+    if command == "agy-auto":
+        auto(args)
+    elif command.startswith("agy-") and command != "agy-account":
+        run(command[4:], args)
+    elif args[:1] == ["add"] and len(args) == 2:
+        add(args[1])
+    elif args[:1] == ["login"] and len(args) == 2:
+        login(args[1])
+    elif args[:1] == ["list"]:
+        list_accounts()
+    else:
+        print(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main()

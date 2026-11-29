@@ -1,0 +1,7 @@
+#!/usr/bin/env -S python3 -I
+"""显示各 Claude 账号的实时查询记录（先刷新；没开就显示上次记录，未查询显示 —）。"""
+import runpy
+from pathlib import Path
+
+if __name__ == "__main__":
+    runpy.run_path(str(Path(__file__).resolve().with_name("_quota_usage.py")))["main"]("claude")

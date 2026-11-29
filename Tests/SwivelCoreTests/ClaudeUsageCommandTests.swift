@@ -1,0 +1,166 @@
+import Foundation
+import Testing
+
+@Suite("Claude CLI refresh and freshness")
+struct ClaudeUsageCommandTests {
+    private func python(_ body: String) throws {
+        let script = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("scripts/_quota_usage.py")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-I", "-c", """
+        import contextlib, io, json, runpy, sys, types
+        from datetime import datetime, timezone
+        g = runpy.run_path(sys.argv[1])["refresh"].__globals__
+        path = object()
+        class Clock:
+            def __init__(self): self.now = 0
+            def monotonic(self): return self.now
+            def sleep(self, seconds): self.now += seconds
+        clock = Clock()
+        g["time"] = clock
+        notifications = []
+        def notify(*args, **kwargs):
+            notifications.append(args[0])
+            return types.SimpleNamespace(returncode=0)
+        g["subprocess"] = types.SimpleNamespace(run=notify, DEVNULL=-3)
+        \(body)
+        """, script.path]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let text = String(decoding: data, as: UTF8.self)
+        #expect(process.terminationStatus == 0, "\(text)")
+    }
+
+    @Test func ordinaryExportsKeepCompletionMarker() throws {
+        try python("""
+        class InputFile:
+            text = ""
+            def read_text(self, **kwargs): return self.text
+        path = InputFile()
+        path.text = json.dumps({"updatedAt": "first", "sweep": "complete-1"})
+        assert g["sweep"](g["load"](path), "claude") == "complete-1"
+        path.text = json.dumps({"updatedAt": "second", "sweep": "complete-1"})
+        assert g["sweep"](g["load"](path), "claude") == "complete-1"
+        path.text = json.dumps({"updatedAt": "third"})
+        assert g["sweep"](g["load"](path), "claude") is None
+        path.text = json.dumps({"sweep": ""})
+        assert g["sweep"](g["load"](path), "claude") == ""
+        path.text = "[]"
+        assert g["load"](path) is None
+        assert not notifications
+        """)
+    }
+
+    @Test func refreshWaitsForCompletedRoundAfterOrdinaryExports() throws {
+        try python("""
+        exports = iter([
+            {"updatedAt": "new", "sweep": "old"},
+            {"updatedAt": "newer"},
+            {"updatedAt": "newest", "sweep": "finished"}])
+        g["load"] = lambda path: next(exports)
+        data, note = g["refresh"](path, "claude", {"sweep": "old"}, 60)
+        assert note is None and data["sweep"] == "finished"
+        assert 0.89 < clock.now < 0.91
+        assert notifications == [["pgrep", "-f", g["APP"]], ["notifyutil", "-p", "com.uhovohu.swivel-sync.refresh"]]
+        """)
+    }
+
+    @Test func refreshWaitCoversBothClientRequests() throws {
+        try python("""
+        def load(path):
+            marker = "finished" if clock.now >= 55 else "old"
+            return {"sweep": marker}
+        g["load"] = load
+        data, note = g["refresh"](path, "claude", {"sweep": "old"}, 60)
+        assert note is None and data["sweep"] == "finished"
+        assert 55 <= clock.now < 56
+        """)
+    }
+
+    @Test func timeoutKeepsCachedDataAndCooldownRoundCanFinish() throws {
+        try python("""
+        cached = {"sweep": "old", "accounts": [{"name": "cached", "fetchedAt": "2026-11-18T01:00:00Z"}]}
+        g["load"] = lambda path: cached
+        data, note = g["refresh"](path, "claude", {"sweep": "old"}, 60)
+        assert note is not None and data == cached
+        assert 60 <= clock.now < 61
+        # A fully cooled-down round still completes without changing any account's fetchedAt.
+        finished = dict(cached, sweep="cooled-down-round")
+        g["load"] = lambda path: finished
+        data, note = g["refresh"](path, "claude", {"sweep": "old"}, 60)
+        assert note is None and data["accounts"] == cached["accounts"]
+        """)
+    }
+
+    @Test func outputUsesEachAccountFetchTime() throws {
+        try python("""
+        now = datetime(2026, 11, 18, 2, 0, tzinfo=timezone.utc)
+        data = {"updatedAt": "invalid-export-time", "accounts": [
+            {"name": "old", "fetchedAt": "2026-11-18T01:20:00Z"},
+            {"name": "fresh", "fetchedAt": "2026-11-18T02:00:00Z"},
+            {"name": "unknown"}]}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            g["claude_output"](data, now)
+        lines = output.getvalue().splitlines()
+        assert "40 分钟前" in next(line for line in lines if "old" in line)
+        assert g["ago"]("2026-11-18T00:00:00Z", now, minutes_only=True) == "120 分钟前"
+        assert "刚刚" in next(line for line in lines if "fresh" in line)
+        assert "尚未查询" in next(line for line in lines if "unknown" in line)
+        assert "更新" not in lines[0]
+        assert g["ago"]("invalid", now, minutes_only=True) == "尚未查询"
+        assert g["ago"]("2026-11-18T03:00:00Z", now, minutes_only=True) == "刚刚"
+        assert not notifications
+        """)
+    }
+
+    @Test func failedAccountsShowLastFailureReason() throws {
+        try python("""
+        now = datetime(2026, 11, 18, 2, 0, tzinfo=timezone.utc)
+        data = {"accounts": [
+            {"name": "broken", "fetchedAt": "2026-11-18T01:20:00Z", "error": "HTTP 401\\n请重新登录"},
+            {"name": "never", "error": "找不到 Cookie"},
+            {"name": "fine", "fetchedAt": "2026-11-18T02:00:00Z"},
+            {"name": "empty", "error": ""}]}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            g["claude_output"](data, now)
+        lines = output.getvalue().splitlines()
+        def after(name):
+            index = next(i for i, line in enumerate(lines) if name in line)
+            return lines[index + 1] if index + 1 < len(lines) else ""
+        assert after("broken") == "    上次查询失败：HTTP 401 请重新登录", lines
+        assert after("never") == "    上次查询失败：找不到 Cookie", lines
+        assert "失败" not in after("fine")
+        assert sum("上次查询失败" in line for line in lines) == 2
+        assert not notifications
+        """)
+    }
+
+    @Test func disabledAccountsShowOffMarkerAtEndOfLine() throws {
+        try python("""
+        now = datetime(2026, 11, 18, 2, 0, tzinfo=timezone.utc)
+        data = {"accounts": [
+            {"name": "paused", "fetchedAt": "2026-11-18T01:20:00Z", "off": True},
+            {"name": "paused_never", "off": True},
+            {"name": "active", "fetchedAt": "2026-11-18T02:00:00Z", "off": False}]}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            g["claude_output"](data, now)
+        lines = output.getvalue().splitlines()
+        paused_line = next(line for line in lines if "paused " in line)
+        paused_never_line = next(line for line in lines if "paused_never" in line)
+        active_line = next(line for line in lines if "active" in line)
+        assert paused_line.endswith("40 分钟前（已关闭查询）"), paused_line
+        assert paused_never_line.endswith("尚未查询（已关闭查询）"), paused_never_line
+        assert active_line.endswith("刚刚") and "已关闭查询" not in active_line, active_line
+        assert not notifications
+        """)
+    }
+}

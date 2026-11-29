@@ -1,0 +1,7 @@
+#!/usr/bin/env -S python3 -I
+"""显示 API 各账号的缓存余额，并请 Swivel Sync 刷新一次。"""
+import runpy
+from pathlib import Path
+
+if __name__ == "__main__":
+    runpy.run_path(str(Path(__file__).resolve().with_name("_quota_usage.py")))["main"]("api")

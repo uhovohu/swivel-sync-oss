@@ -1,0 +1,77 @@
+name: Release
+
+# Swivel Sync: push a `sync-X.Y.Z` tag (or run manually) to build the app on
+# GitHub's Mac and attach `Swivel-Sync-X.Y.Z.dmg` to a GitHub Release, so every
+# version's installer is kept. Ad-hoc signed: no certificate, no secrets,
+# no Developer ID, no Sparkle.
+
+on:
+  push:
+    tags:
+      - "sync-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. sync-1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build dmg + release
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          # Full history so build-app.sh's rev-count build number is monotonic.
+          fetch-depth: 0
+
+      - name: Select Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
+          sudo xcode-select -s "${XCODE:-/Applications/Xcode.app}"
+          swift --version
+
+      - name: Derive version
+        id: version
+        run: |
+          RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$RAW_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${RAW_TAG#sync-}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        env:
+          MARKETING_VERSION: ${{ steps.version.outputs.version }}
+        run: ./build-app.sh --release
+
+      - name: Rename dmg
+        id: artifact
+        run: |
+          V="${{ steps.version.outputs.version }}"
+          SRC="build/Swivel-$V.dmg"
+          if [ ! -f "$SRC" ]; then echo "::error::$SRC not found"; exit 1; fi
+          DMG="build/Swivel-Sync-$V.dmg"
+          mv "$SRC" "$DMG"
+          echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(shasum -a 256 "$DMG" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Swivel Sync ${{ steps.version.outputs.version }}
+          body: |
+            提交：${{ github.sha }}
+
+            SHA-256：`${{ steps.artifact.outputs.sha256 }}`
+
+            未用开发者证书签名：第一次打开时右键 App 选「打开」。
+          draft: false
+          prerelease: false
+          files: ${{ steps.artifact.outputs.dmg }}
