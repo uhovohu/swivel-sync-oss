@@ -4,15 +4,15 @@
 
 Swivel Sync is a modified version of [Swivel](https://github.com/jspanji/Swivel) by Joe Sunny, used under the MIT License.
 
-A macOS menu bar app for switching Claude Desktop accounts without signing out, synchronizing Claude Code sidebar conversation lists and folder order, switching third-party inference gateways, and viewing Claude, CLI, CPA, and API usage in the menu bar panel. The Claude page is always available. The CLI, CPA, and API pages appear when configured, and their settings are always available in the gear menu.
+A macOS menu bar app for switching Claude Desktop accounts without signing out, syncing Code mode conversations between accounts, switching third-party inference gateways, and viewing Claude, CLI, CPA, and API usage in the menu bar panel. The Claude page is always available. The CLI, CPA, and API pages appear when configured, and their settings are always available in the gear menu.
 
-It works only with the Claude desktop app for macOS. It does not switch accounts for claude.ai in a browser, the mobile apps, or Claude Code in a terminal; "Claude Code sidebar" means the Code page inside the desktop app.
+It works only with the Claude desktop app for macOS. It does not switch accounts for claude.ai in a browser, the mobile apps, or Claude Code in a terminal; "Code mode" means the Code page inside the desktop app.
 
 ## Changes from Swivel
 
 Main additions and changes compared with the original Swivel:
 
-- **Sidebar sync**: synchronizes Claude Code sidebar conversation lists and folder order between Claude Desktop accounts, automatically on switch or manually from the sync menu.
+- **Conversation sync between accounts**: Code mode conversations in Claude Desktop are synced across accounts, so every account sees the same conversations.
 - **Gateway**: switches Claude Desktop between third-party inference gateways and shows their recent usage.
 - **CLI / CPA / API usage pages**: optional menu bar pages for command-line tool quotas, CPA quotas (with quick groups), and API key balances, plus matching command-line queries (`claude-usage`, `cli-usage`, `cpa-usage`, `api-usage`).
 - **Multiple agy accounts**: `agy-account` / `agy-auto` for running Antigravity CLI (`agy`) across several Google accounts.

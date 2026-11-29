@@ -28,7 +28,7 @@
 Swivel Sync is a macOS menu bar utility designed for the following tasks:
 
 - **Switching Claude Desktop accounts**: Saves a local snapshot of each Claude account's session and preferences so you can switch from the menu bar panel without signing out each time.
-- **Synchronizing sidebar conversation lists and folder order**: Keeps Claude Code sidebar conversation cards and project folder order synchronized across Claude accounts (and third-party mode `Claude-3p`).
+- **Conversation sync between accounts**: Code mode conversations in Claude Desktop are synced across accounts (including third-party mode `Claude-3p`), so every account sees the same conversations.
 - **Switching third-party inference gateways (Gateway)**: Switches Claude Desktop between the official Claude service and Anthropic-compatible third-party inference gateways, and reports per-gateway token usage from local transcripts.
 - **Viewing multi-provider usage and balances**: Displays stored subscription quotas and API balances on the **Claude**, **CLI**, **CPA**, and **API** pages and through companion command-line scripts.
 
