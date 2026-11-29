@@ -77,9 +77,9 @@ jobs:
             xattr -dr com.apple.quarantine "/Applications/Swivel Sync.app"
             ```
 
-            不用终端的办法见 [README](https://github.com/uhovohu/swivel-sync-oss/blob/main/README.zh-CN.md#第一次打开解除系统拦截)。
+            不用终端的办法见 [README](https://github.com/uhovohu/swivel-sync-oss/blob/main/README.md#第一次打开解除系统拦截)。
 
-            Not signed with an Apple Developer ID. After dragging the app into /Applications, run the command above before opening it (once per new version). See the [README](https://github.com/uhovohu/swivel-sync-oss/blob/main/README.md#first-launch-clearing-the-gatekeeper-block) for a no-Terminal option.
+            Not signed with an Apple Developer ID. After dragging the app into /Applications, run the command above before opening it (once per new version). See the [README](https://github.com/uhovohu/swivel-sync-oss/blob/main/README.en.md#first-launch-clearing-the-gatekeeper-block) for a no-Terminal option.
           draft: false
           prerelease: false
           files: ${{ steps.artifact.outputs.dmg }}
