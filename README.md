@@ -2,22 +2,66 @@
 
 简体中文 | [English](README.en.md)
 
-Swivel Sync 基于 Joe Sunny 的 [Swivel](https://github.com/jspanji/Swivel) 修改，按 MIT 许可证使用。
-
-一个 macOS 菜单栏应用：不用退出登录就能切换 Claude 桌面版账号，在不同账号之间同步 Code 模式的对话（默认开启，每次切换账号自动同步），切换第三方推理网关（Gateway），并在菜单栏面板里查看 Claude、CLI、CPA、API 的用量。Claude 页始终显示；CLI、CPA、API 页配置后才出现，它们的设置始终可以从齿轮菜单打开。
+一个 macOS 菜单栏应用：切换 Claude 桌面版的账号和第三方网关，在账号之间同步 Code 模式的对话，并查看各项用量。
 
 仅适用于 macOS 版 Claude 桌面程序，不涉及网页版 claude.ai、手机 App 和终端里的 Claude Code；文中的「Code 模式」指桌面版里的 Code 页面。
 
-## 相对 Swivel 的改动
+## 软件功能
 
-和原版 Swivel 相比，主要新增和修改了：
+### 一、切换：Claude 账号与第三方网关
 
-- **账号间对话同步**：Claude 桌面版 Code 模式的对话，在不同账号之间同步，切换账号后看到的是同一批对话。**默认开启**：每次切换账号都会先同步再切换，同步失败就取消这次切换；在某个账号里删掉的对话，其他账号也会删掉。这些都可以在 **同步设置…** 里关闭。
-- **Gateway**：让 Claude 桌面版在第三方推理网关之间切换，并显示近期用量。
-- **CLI / CPA / API 用量页**：可选的菜单栏页面，分别显示命令行工具额度、CPA 额度（支持快捷分组）和 API 密钥余额；另有对应的命令行查询（`claude-usage`、`cli-usage`、`cpa-usage`、`api-usage`）。
-- **agy 多账号**：`agy-account` / `agy-auto`，用多个 Google 账号运行 Antigravity CLI（`agy`）。
-- **通用设置**：通用设置窗口，可设置开机启动和菜单栏图标样式（默认循环箭头）。
-- 独立的应用名和 Bundle ID（`Swivel Sync`、`com.uhovohu.swivel-sync`），可以和官方 Swivel 同时安装。
+**切换 Claude 账号**
+
+Claude 桌面版同一时间只能登录一个账号。本软件为每个账号单独保存登录状态，在菜单栏面板中点击即可切换：自动退出 Claude、换入目标账号的登录状态，再重新打开 Claude，全程无需退出登录或重新输入账号。
+
+**切换第三方网关**
+
+Claude 桌面版也可以改用兼容 Anthropic 接口的第三方推理网关。网关与账号列在同一面板中，切换方式相同，也可以随时切回官方账号。
+
+### 二、对话同步（默认开启）
+
+**解决的问题**
+
+Claude 桌面版 Code 模式的对话列表按账号分开存放：账号 A 中的对话，切换到账号 B 后不会显示，尽管对话内容仍保存在本机。
+
+**同步方式**
+
+每次切换账号前，先合并各账号的对话列表，再完成切换。无论切到哪个账号，看到的都是同一批对话。
+
+**示例**
+
+- 在账号 A 中开启对话「整理季度报表」，中途 A 的额度用尽。
+- 切换到账号 B 后，列表中同样有「整理季度报表」，打开即可继续。
+- 若在 B 中删除该对话，切回 A 时，A 中的这个对话也会一并删除。
+
+**安全机制**
+
+同步失败时取消本次切换并提示，不在同步未完成的状态下切换账号。每次同步前自动备份。
+
+以上行为均可在「同步设置…」中关闭或调整，也支持随时手动同步。
+
+### 三、用量查询
+
+在菜单栏面板中按页面查看额度与余额：
+- **Claude**：各账号的 5 小时额度和 7 天额度用量，以及各网关近 1 天、7 天的 token 用量。
+- **CLI**：命令行工具（目前为 Antigravity CLI，即 agy）登录账号的订阅额度。附带 `agy-account`，可同时登录多个 Google 账号使用 agy。
+- **CPA**：自建 CPA 服务中各订阅账号的额度。
+- **API**：各家 API 的余额。
+
+CLI、CPA、API 三页在配置后才显示。
+
+### 四、终端查询
+
+上述用量也可以在终端中查询，结果与面板一致：
+
+| 命令 | 查询内容 |
+| --- | --- |
+| `claude-usage` | 各 Claude 账号用量 |
+| `cli-usage` | 命令行工具账号额度 |
+| `cpa-usage` | CPA 订阅额度 |
+| `api-usage` | API 余额 |
+
+命令随软件一起安装，首次启动时会自动放到 `~/.local/bin`。运行时会通知软件刷新数据；软件没开的时候，显示的是上一次查到的结果。
 
 ## 安装
 
@@ -74,6 +118,10 @@ open "/Applications/Swivel Sync.app"
 ## 参与贡献
 
 见 [CONTRIBUTING.md](CONTRIBUTING.md)（英文）。Swift 包把可执行程序和 `SwivelCore` 库及其 Swift Testing 测试分开。
+
+## 关于原版
+
+本软件基于 Joe Sunny 的 [Swivel](https://github.com/jspanji/Swivel) 修改，按 MIT 许可证使用。软件名与 Bundle ID 均独立，可与原版同时安装。
 
 ## 许可证
 

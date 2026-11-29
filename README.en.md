@@ -2,22 +2,66 @@
 
 [简体中文](README.md) | English
 
-Swivel Sync is a modified version of [Swivel](https://github.com/jspanji/Swivel) by Joe Sunny, used under the MIT License.
-
-A macOS menu bar app for switching Claude Desktop accounts without signing out, syncing Code mode conversations between accounts (on by default, on every account switch), switching third-party inference gateways, and viewing Claude, CLI, CPA, and API usage in the menu bar panel. The Claude page is always available. The CLI, CPA, and API pages appear when configured, and their settings are always available in the gear menu.
+A macOS menu bar app for switching Claude Desktop accounts and third-party gateways, syncing Code mode conversations between accounts, and checking usage.
 
 It works only with the Claude desktop app for macOS. It does not switch accounts for claude.ai in a browser, the mobile apps, or Claude Code in a terminal; "Code mode" means the Code page inside the desktop app.
 
-## Changes from Swivel
+## Features
 
-Main additions and changes compared with the original Swivel:
+### 1. Switching: Claude accounts and third-party gateways
 
-- **Conversation sync between accounts**: Code mode conversations in Claude Desktop are synced across accounts, so every account sees the same conversations. **On by default**: every account switch syncs first and is cancelled if the sync fails, and a conversation deleted in one account is deleted in the others. Each of these can be turned off in **同步设置…** (Sync Settings…).
-- **Gateway**: switches Claude Desktop between third-party inference gateways and shows their recent usage.
-- **CLI / CPA / API usage pages**: optional menu bar pages for command-line tool quotas, CPA quotas (with quick groups), and API key balances, plus matching command-line queries (`claude-usage`, `cli-usage`, `cpa-usage`, `api-usage`).
-- **Multiple agy accounts**: `agy-account` / `agy-auto` for running Antigravity CLI (`agy`) across several Google accounts.
-- **General settings**: a General Settings window for launch at login and the menu bar icon style (circular arrows by default).
-- Own app name and bundle ID (`Swivel Sync`, `com.uhovohu.swivel-sync`), so it installs alongside the official Swivel.
+**Switching Claude accounts**
+
+Claude Desktop can be signed in to only one account at a time. Swivel Sync saves the sign-in state of each account separately and switches with one click in the menu bar panel: it quits Claude, swaps in the target account's sign-in state, and reopens Claude. No signing out and no re-entering credentials.
+
+**Switching third-party gateways**
+
+Claude Desktop can also use a third-party inference gateway that is compatible with the Anthropic API. Gateways are listed in the same panel as accounts and switch the same way, and you can switch back to an official account at any time.
+
+### 2. Conversation sync (on by default)
+
+**The problem**
+
+Claude Desktop keeps the Code mode conversation list per account: a conversation started in account A does not appear after switching to account B, even though its content is still stored on the Mac.
+
+**How sync works**
+
+Before every account switch, the conversation lists of all accounts are merged, then the switch completes. Whichever account you switch to, you see the same set of conversations.
+
+**Example**
+
+- In account A you start a conversation, "Quarterly report", and A runs out of usage partway through.
+- After switching to account B, "Quarterly report" is in B's list too; open it and continue.
+- If you delete the conversation in B, it is also deleted from A when you switch back.
+
+**Safeguards**
+
+If sync fails, the switch is cancelled with a notice; Swivel Sync never switches while a sync is incomplete. A backup is made before every sync.
+
+All of this can be turned off or adjusted in **同步设置…** (Sync Settings…), and you can also sync manually at any time.
+
+### 3. Usage
+
+The menu bar panel shows quotas and balances on separate pages:
+- **Claude**: each account's 5-hour and 7-day usage, plus each gateway's token usage over the last 1 and 7 days.
+- **CLI**: subscription quotas of accounts signed in to command-line tools (currently Antigravity CLI, `agy`). Includes `agy-account` for using agy with several Google accounts at once.
+- **CPA**: quotas of the subscription accounts in a self-hosted CPA service.
+- **API**: balances of API providers.
+
+The CLI, CPA, and API pages appear only once configured.
+
+### 4. Terminal queries
+
+The same usage can be queried in a terminal, with the same results as the panel:
+
+| Command | Shows |
+| --- | --- |
+| `claude-usage` | Claude account usage |
+| `cli-usage` | Command-line tool account quotas |
+| `cpa-usage` | CPA subscription quotas |
+| `api-usage` | API balances |
+
+The commands ship with the app and are linked into `~/.local/bin` on first launch. Running one asks the app to refresh; if the app is not running, the last retrieved results are shown.
 
 ## Install
 
@@ -74,6 +118,10 @@ open "/Applications/Swivel Sync.app"
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). The Swift package separates the executable from the `SwivelCore` library and its Swift Testing tests.
+
+## About the original
+
+Swivel Sync is a modified version of [Swivel](https://github.com/jspanji/Swivel) by Joe Sunny, used under the MIT License. It has its own app name and bundle ID, so it can be installed alongside the original.
 
 ## License
 
