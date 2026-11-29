@@ -4,7 +4,7 @@
 
 Swivel Sync 基于 Joe Sunny 的 [Swivel](https://github.com/jspanji/Swivel) 修改，按 MIT 许可证使用。
 
-一个 macOS 菜单栏应用：不用退出登录就能切换 Claude 桌面版账号，在不同账号之间同步 Code 模式的对话，切换第三方推理网关（Gateway），并在菜单栏面板里查看 Claude、CLI、CPA、API 的用量。Claude 页始终显示；CLI、CPA、API 页配置后才出现，它们的设置始终可以从齿轮菜单打开。
+一个 macOS 菜单栏应用：不用退出登录就能切换 Claude 桌面版账号，在不同账号之间同步 Code 模式的对话（默认开启，每次切换账号自动同步），切换第三方推理网关（Gateway），并在菜单栏面板里查看 Claude、CLI、CPA、API 的用量。Claude 页始终显示；CLI、CPA、API 页配置后才出现，它们的设置始终可以从齿轮菜单打开。
 
 仅适用于 macOS 版 Claude 桌面程序，不涉及网页版 claude.ai、手机 App 和终端里的 Claude Code；文中的「Code 模式」指桌面版里的 Code 页面。
 
@@ -12,7 +12,7 @@ Swivel Sync 基于 Joe Sunny 的 [Swivel](https://github.com/jspanji/Swivel) 修
 
 和原版 Swivel 相比，主要新增和修改了：
 
-- **账号间对话同步**：Claude 桌面版 Code 模式的对话，在不同账号之间同步，切换账号后看到的是同一批对话。
+- **账号间对话同步**：Claude 桌面版 Code 模式的对话，在不同账号之间同步，切换账号后看到的是同一批对话。**默认开启**：每次切换账号都会先同步再切换，同步失败就取消这次切换；在某个账号里删掉的对话，其他账号也会删掉。这些都可以在 **同步设置…** 里关闭。
 - **Gateway**：让 Claude 桌面版在第三方推理网关之间切换，并显示近期用量。
 - **CLI / CPA / API 用量页**：可选的菜单栏页面，分别显示命令行工具额度、CPA 额度（支持快捷分组）和 API 密钥余额；另有对应的命令行查询（`claude-usage`、`cli-usage`、`cpa-usage`、`api-usage`）。
 - **agy 多账号**：`agy-account` / `agy-auto`，用多个 Google 账号运行 Antigravity CLI（`agy`）。
