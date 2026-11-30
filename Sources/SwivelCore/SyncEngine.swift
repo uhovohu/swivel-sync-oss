@@ -333,6 +333,85 @@ enum SyncEngine {
         return (root["preferences"] as? [String: Any])?["epitaxyPrefs"] as? [String: Any] ?? [:]
     }
 
+    // MARK: - Restore to backup
+
+    /// All `列表同步_*` backup folders under `backupRoot`, newest first.
+    static func listBackups(manager: ProfileManager) -> [URL] {
+        let root = backupRoot(for: manager)
+        let names = ((try? fm.contentsOfDirectory(atPath: root.path)) ?? [])
+            .filter { $0.hasPrefix("列表同步_") }
+            .sorted(by: >)
+        return names.map { root.appendingPathComponent($0) }
+    }
+
+    /// Bring every syncing account's sidebar back to the state captured in
+    /// `backup`: cards that existed in the backup (newest file per id, across
+    /// the backup's account subfolders) are written into every currently
+    /// syncing account, replacing same-name files and clearing any matching
+    /// `deleted_<id>` marker. Conversations created since the backup (no card
+    /// for that id anywhere in the backup) are left untouched.
+    ///
+    /// Claude must be fully quit while this runs. Takes its own backup of the
+    /// live folders first, in the same format as `run`, so the restore itself
+    /// can be undone.
+    static func restore(manager: ProfileManager, from backup: URL) -> Result {
+        let all = discoverSides(manager: manager)
+        let disabled = manager.syncDisabledSides()
+        let sides = all.filter { $0.dir != nil && !disabled.contains($0.name) }
+        if sides.isEmpty {
+            return Result(ok: true, changed: 0, output: "没有参与同步的账号，不用恢复")
+        }
+        if manager.isClaudeRunning() {
+            return Result(ok: false, changed: 0, output: "恢复要先退出 Claude App")
+        }
+
+        // Union of cards across the backup's account subfolders; newest file
+        // wins when the same id appears more than once.
+        let backupAccountDirs = ((try? fm.contentsOfDirectory(at: backup, includingPropertiesForKeys: nil)) ?? [])
+        var winners: [String: URL] = [:]
+        for dir in backupAccountDirs {
+            for (sid, card) in cards(dir) {
+                if let existing = winners[sid], mtime(existing) >= mtime(card.path) { continue }
+                winners[sid] = card.path
+            }
+        }
+        if winners.isEmpty {
+            return Result(ok: true, changed: 0, output: "所选备份里没有卡片，不用恢复")
+        }
+
+        let stamp: String = {
+            let f = DateFormatter(); f.dateFormat = "yyyyMMdd_HHmmss"; return f.string(from: Date())
+        }()
+        let root = backupRoot(for: manager)
+        let bk: URL
+        do {
+            bk = try createBackupDirectory(in: root, stamp: stamp)
+        } catch {
+            log.error("restore backup dir create failed: \(error.localizedDescription, privacy: .public)")
+            return Result(ok: false, changed: 0, output: "恢复出错：\(error.localizedDescription)")
+        }
+
+        do {
+            for side in sides {
+                try fm.copyItem(at: side.dir!, to: bk.appendingPathComponent(side.name))
+            }
+            for side in sides {
+                let dir = side.dir!
+                for (sid, src) in winners {
+                    try replace(src, to: dir.appendingPathComponent("local_\(sid).json"))
+                    let marker = dir.appendingPathComponent("deleted_\(sid)")
+                    if fm.fileExists(atPath: marker.path) { try fm.removeItem(at: marker) }
+                }
+            }
+        } catch {
+            log.error("restore failed: \(error.localizedDescription, privacy: .public)")
+            return Result(ok: false, changed: 0,
+                           output: "恢复出错：\(error.localizedDescription)\n改动前的备份在 \(bk.path)")
+        }
+        return Result(ok: true, changed: winners.count,
+                       output: "已恢复到备份时间点（备份里共 \(winners.count) 条对话）；恢复前的备份在 \(bk.path)")
+    }
+
     static func createBackupDirectory(in root: URL, stamp: String) throws -> URL {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         var name = "列表同步_\(stamp)"

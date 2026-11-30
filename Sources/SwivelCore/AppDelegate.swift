@@ -696,7 +696,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Swivel Sync: sync actions
 
     func openSyncSettings() {
-        syncSettingsWindow.show(manager: manager) { [weak self] in self?.handleSyncNow() }
+        syncSettingsWindow.show(
+            manager: manager,
+            onSyncNow: { [weak self] in self?.handleSyncNow() },
+            onRestore: { [weak self] in self?.handleRestoreBackup() }
+        )
     }
 
     func handleSyncNow() {
@@ -713,6 +717,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onStart: { [weak self] in
                 self?.statusItemController?.closePopover()
+                self?.syncSettingsWindow.close()
                 self?.setSwitchingUI(target: "同步")
             },
             onProgress: { [weak self] status in
@@ -732,6 +737,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   detail: "Claude 保持关闭。\n\n" + r.output)
                 case .failure(let e):
                     Dialogs.alert("同步失败", style: .critical, detail: e.localizedDescription)
+                }
+            }
+        )
+    }
+
+    func handleRestoreBackup() {
+        let backups = SyncEngine.listBackups(manager: manager)
+        guard !backups.isEmpty else {
+            Dialogs.alert("没有可用的备份", style: .informational, detail: "同步一次后才会有备份。")
+            return
+        }
+
+        let width: CGFloat = 240
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: width, height: 24))
+        let parse = DateFormatter(); parse.dateFormat = "yyyyMMdd_HHmmss"
+        let show = DateFormatter(); show.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        popup.addItems(withTitles: backups.map { url in
+            let name = url.lastPathComponent
+            let stamp = String(name.dropFirst("列表同步_".count).prefix(15))
+            return parse.date(from: stamp).map { show.string(from: $0) } ?? name
+        })
+
+        let a = NSAlert()
+        a.messageText = "恢复备份"
+        // NSAlert centres its informative text, so the explanation sits in
+        // the accessory view, left-aligned above the backup picker.
+        let label = NSTextField(wrappingLabelWithString: "对话列表将恢复到所选时间：\n· 此时间点后删除的对话会恢复\n· 此时间点后新建的对话不受影响")
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        label.alignment = .left
+        label.preferredMaxLayoutWidth = width
+        let labelHeight = ceil(label.fittingSize.height)
+        let gap: CGFloat = 10
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: labelHeight + gap + 24))
+        label.frame = NSRect(x: 0, y: 24 + gap, width: width, height: labelHeight)
+        box.addSubview(label)
+        box.addSubview(popup)
+        a.accessoryView = box
+        a.addButton(withTitle: "恢复")
+        a.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        syncSettingsWindow.close()
+
+        let backup = backups[popup.indexOfSelectedItem]
+        switcher.performRestore(
+            from: backup,
+            preflight: { true },
+            onBusy: {
+                Dialogs.alert("恢复失败", style: .warning, detail: ProfileError.busy.localizedDescription)
+            },
+            onStart: { [weak self] in
+                self?.statusItemController?.closePopover()
+                self?.setSwitchingUI(target: "恢复")
+            },
+            onProgress: { [weak self] status in
+                guard let button = self?.statusItem.button else { return }
+                MainActor.assumeIsolated {
+                    button.toolTip = status
+                }
+            },
+            onCompletion: { [weak self] outcome in
+                guard let self = self else { return }
+                self.clearSwitchingUI()
+                switch outcome {
+                case .success(let r) where r.ok:
+                    Dialogs.notify(title: "已恢复", body: "对话列表已恢复到所选时间点。")
+                case .success(let r):
+                    Dialogs.alert("恢复失败", style: .warning,
+                                  detail: "Claude 保持关闭。\n\n" + r.output)
+                case .failure(let e):
+                    Dialogs.alert("恢复失败", style: .critical, detail: e.localizedDescription)
                 }
             }
         )

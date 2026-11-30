@@ -21,6 +21,7 @@ final class SyncSettingsModel: ObservableObject {
 
     private let manager: ProfileManager
     let onSyncNow: () -> Void
+    let onRestore: () -> Void
     var backupRoot: URL { SyncEngine.backupRoot(for: manager) }
 
     @Published var rows: [Row] = []
@@ -32,9 +33,10 @@ final class SyncSettingsModel: ObservableObject {
 
     static let keepChoices = [5, 10, 20, 50]
 
-    init(manager: ProfileManager, onSyncNow: @escaping () -> Void) {
+    init(manager: ProfileManager, onSyncNow: @escaping () -> Void, onRestore: @escaping () -> Void) {
         self.manager = manager
         self.onSyncNow = onSyncNow
+        self.onRestore = onRestore
         reload()
     }
 
@@ -163,6 +165,7 @@ struct SyncSettingsView: View {
 
             HStack {
                 Spacer()
+                Button("恢复备份…") { model.onRestore() }
                 Button("打开备份文件夹") {
                     try? FileManager.default.createDirectory(at: model.backupRoot, withIntermediateDirectories: true)
                     NSWorkspace.shared.open(model.backupRoot)
@@ -228,13 +231,15 @@ final class SyncSettingsWindow {
     private let managed = ManagedWindow()
     private var model: SyncSettingsModel?
 
-    func show(manager: ProfileManager, onSyncNow: @escaping () -> Void) {
+    func show(manager: ProfileManager, onSyncNow: @escaping () -> Void, onRestore: @escaping () -> Void) {
         if let model {
             model.reload()
         } else {
-            model = SyncSettingsModel(manager: manager, onSyncNow: onSyncNow)
+            model = SyncSettingsModel(manager: manager, onSyncNow: onSyncNow, onRestore: onRestore)
         }
         let model = model!
         managed.show(title: "同步设置") { SyncSettingsView(model: model) }
     }
+
+    func close() { managed.close() }
 }

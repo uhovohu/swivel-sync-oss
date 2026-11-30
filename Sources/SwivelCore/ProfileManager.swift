@@ -410,6 +410,23 @@ final class ProfileManager: @unchecked Sendable {
         }
     }
 
+    /// Quit Claude and restore every syncing account's sidebar to the state
+    /// captured in `backup`, then reopen Claude if it succeeded (on failure
+    /// Claude stays closed). Blocking; off main.
+    func restoreBackup(_ backup: URL, progress: @escaping (String) -> Void) throws -> SyncEngine.Result {
+        try tryLocked {
+            progress("正在退出 Claude…")
+            guard claudeApp.quitAndWait(10) else { throw ProfileError.claudeDidNotQuit }
+            progress("正在恢复对话列表…")
+            let result = SyncEngine.restore(manager: self, from: backup)
+            if result.ok {
+                progress("正在打开 Claude…")
+                claudeApp.launch()
+            }
+            return result
+        }
+    }
+
     /// Move an account up (-1) or down (+1) in the popover list.
     func moveProfile(_ name: String, by offset: Int) throws {
         try updateState { state in

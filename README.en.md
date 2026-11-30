@@ -36,7 +36,7 @@ Before every account switch, the conversation lists of all accounts are merged, 
 
 **Safeguards**
 
-If sync fails, the switch is cancelled with a notice; Swivel Sync never switches while a sync is incomplete. A backup is made before every sync.
+If sync fails, the switch is cancelled with a notice; Swivel Sync never switches while a sync is incomplete. A backup is made before every sync, and the conversation list can be restored from a backup.
 
 All of this can be turned off or adjusted in **同步设置…** (Sync Settings…), and you can also sync manually at any time.
 

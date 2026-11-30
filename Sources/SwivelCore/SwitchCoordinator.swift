@@ -160,4 +160,55 @@ final class SwitchCoordinator {
             }
         }
     }
+
+    /// Run `ProfileManager.restoreBackup` under the same busy state as
+    /// `performSync`.
+    func performRestore(
+        from backup: URL,
+        preflight: () -> Bool,
+        onBusy: () -> Void = { NSSound.beep() },
+        onStart: @escaping () -> Void,
+        onProgress: @escaping (String) -> Void,
+        onCompletion: @escaping (Result<SyncEngine.Result, Error>) -> Void
+    ) {
+        dispatchPrecondition(condition: .onQueue(.main))
+
+        if isPreflighting || activeOperationID != nil {
+            onBusy()
+            return
+        }
+        isPreflighting = true
+        let preflightResult = preflight()
+        isPreflighting = false
+        guard preflightResult else { return }
+        if activeOperationID != nil {
+            onBusy()
+            return
+        }
+
+        let opID = UUID()
+        activeOperationID = opID
+        onStart()
+
+        let manager = self.manager
+        let weakCoordinator = MainQueueBox({ [weak self] in self })
+        let progressBox = MainQueueBox(onProgress)
+        let completionBox = MainQueueBox(onCompletion)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = Result {
+                try manager.restoreBackup(backup) { status in
+                    DispatchQueue.main.async {
+                        guard weakCoordinator.value()?.activeOperationID == opID else { return }
+                        progressBox.value(status)
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let coordinator = weakCoordinator.value(), coordinator.activeOperationID == opID else { return }
+                coordinator.activeOperationID = nil
+                completionBox.value(outcome)
+            }
+        }
+    }
 }

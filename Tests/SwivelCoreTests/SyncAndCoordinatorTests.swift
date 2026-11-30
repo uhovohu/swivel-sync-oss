@@ -205,7 +205,7 @@ struct SyncAndCoordinatorTests {
         let dirReady2 = try #require(try setupProfileWithSidebar(in: home, name: "ReadyTwo", uuid: "uuid-r2", createSidebar: true))
         _ = try setupProfileWithSidebar(in: home, name: "MissingYet", uuid: "uuid-missing", createSidebar: false)
 
-        let model = SyncSettingsModel(manager: mgr, onSyncNow: {})
+        let model = SyncSettingsModel(manager: mgr, onSyncNow: {}, onRestore: {})
         #expect(model.keep == 10)
         #expect(mgr.syncBackupKeep() == nil)
         #expect(mgr.syncDisabledSides().isEmpty)
@@ -265,7 +265,7 @@ struct SyncAndCoordinatorTests {
         _ = try setupProfileWithSidebar(in: home, name: "MissingYet", uuid: "uuid-missing", createSidebar: false)
 
         // Missing folder, not unticked: shown as taking part, and it blocks sync.
-        let model = SyncSettingsModel(manager: mgr, onSyncNow: {})
+        let model = SyncSettingsModel(manager: mgr, onSyncNow: {}, onRestore: {})
         let before = try #require(model.rows.first { $0.name == "MissingYet" })
         #expect(before.dir == nil)
         #expect(before.enabled == true)
@@ -285,7 +285,7 @@ struct SyncAndCoordinatorTests {
         #expect(unblocked.ok == true)
 
         // A reopened window keeps the two states apart.
-        let reopened = SyncSettingsModel(manager: mgr, onSyncNow: {})
+        let reopened = SyncSettingsModel(manager: mgr, onSyncNow: {}, onRestore: {})
         let reloaded = try #require(reopened.rows.first { $0.name == "MissingYet" })
         #expect(reloaded.enabled == false)
         #expect(reloaded.userDisabled == true)
@@ -721,5 +721,110 @@ struct SyncAndCoordinatorTests {
         #expect(recoveredSwitchSucceeded)
         #expect(mgr.activeProfile() == "Alpha")
         #expect(launchCount.value == 1)
+    }
+
+    // MARK: - Restore
+
+    private func writeDeletedMarker(in dir: URL, sid: String, time: Int64) throws {
+        try String(time).write(to: dir.appendingPathComponent("deleted_\(sid)"), atomically: true, encoding: .utf8)
+    }
+
+    @Test func restoreRevivesCardsDeletedEverywhereAndLeavesNewerCardsAlone() throws {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let fm = FileManager.default
+        let mgr = makeManager(home: home)
+
+        let dirOne = try #require(try setupProfileWithSidebar(in: home, name: "One", uuid: "uuid-1", createSidebar: true))
+        let dirTwo = try #require(try setupProfileWithSidebar(in: home, name: "Two", uuid: "uuid-2", createSidebar: true))
+
+        // A backup folder holding card A as it looked before it was deleted.
+        let bkRoot = SyncEngine.backupRoot(for: mgr)
+        let backup = try SyncEngine.createBackupDirectory(in: bkRoot, stamp: "20260101_000000")
+        let backupOne = backup.appendingPathComponent("One")
+        try fm.createDirectory(at: backupOne, withIntermediateDirectories: true)
+        try writeCard(in: backupOne, sid: "A", title: "Card A", lastActivityAt: 1000)
+
+        // Both accounts today: A was deleted (marker, no local_A.json); B is a
+        // brand-new card created after the backup, on both sides.
+        try writeDeletedMarker(in: dirOne, sid: "A", time: 2000)
+        try writeDeletedMarker(in: dirTwo, sid: "A", time: 2000)
+        try writeCard(in: dirOne, sid: "B", title: "Card B", lastActivityAt: 3000)
+        try writeCard(in: dirTwo, sid: "B", title: "Card B", lastActivityAt: 3000)
+
+        let result = SyncEngine.restore(manager: mgr, from: backup)
+        #expect(result.ok)
+        #expect(result.changed == 1)
+
+        for dir in [dirOne, dirTwo] {
+            let restored = dir.appendingPathComponent("local_A.json")
+            #expect(fm.fileExists(atPath: restored.path))
+            let obj = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: restored)) as? [String: Any])
+            #expect(obj["title"] as? String == "Card A")
+            #expect(!fm.fileExists(atPath: dir.appendingPathComponent("deleted_A").path))
+
+            // B was never in the backup, so it is left exactly as it was.
+            let keptB = dir.appendingPathComponent("local_B.json")
+            #expect(fm.fileExists(atPath: keptB.path))
+            let bObj = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: keptB)) as? [String: Any])
+            #expect(bObj["title"] as? String == "Card B")
+        }
+    }
+
+    @Test func restoreTakesItsOwnBackupOfTheLiveStateBeforeWriting() throws {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let fm = FileManager.default
+        let mgr = makeManager(home: home)
+
+        let dirOne = try #require(try setupProfileWithSidebar(in: home, name: "One", uuid: "uuid-1", createSidebar: true))
+        _ = try #require(try setupProfileWithSidebar(in: home, name: "Two", uuid: "uuid-2", createSidebar: true))
+
+        let bkRoot = SyncEngine.backupRoot(for: mgr)
+        let backup = try SyncEngine.createBackupDirectory(in: bkRoot, stamp: "20260101_000000")
+        let backupOne = backup.appendingPathComponent("One")
+        try fm.createDirectory(at: backupOne, withIntermediateDirectories: true)
+        try writeCard(in: backupOne, sid: "A", title: "Card A", lastActivityAt: 1000)
+
+        // Live state right before the restore: a card C that only exists now.
+        try writeCard(in: dirOne, sid: "C", title: "Current Card", lastActivityAt: 5000)
+
+        let before = Set(try fm.contentsOfDirectory(atPath: bkRoot.path).filter { $0.hasPrefix("列表同步_") })
+        let result = SyncEngine.restore(manager: mgr, from: backup)
+        #expect(result.ok)
+
+        let after = Set(try fm.contentsOfDirectory(atPath: bkRoot.path).filter { $0.hasPrefix("列表同步_") })
+        let newBackups = after.subtracting(before)
+        #expect(newBackups.count == 1)
+        let newBackup = bkRoot.appendingPathComponent(try #require(newBackups.first))
+
+        // The new backup folder holds the pre-restore state (card C, from One).
+        let savedCard = newBackup.appendingPathComponent("One").appendingPathComponent("local_C.json")
+        #expect(fm.fileExists(atPath: savedCard.path))
+        let obj = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: savedCard)) as? [String: Any])
+        #expect(obj["title"] as? String == "Current Card")
+    }
+
+    @Test func restoreRefusesWhileClaudeIsRunning() throws {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let fm = FileManager.default
+        let runningMgr = makeManager(
+            home: home,
+            claudeApp: ClaudeAppHooks(isRunning: { true }, quitAndWait: { _ in true }, launch: {})
+        )
+
+        _ = try #require(try setupProfileWithSidebar(in: home, name: "One", uuid: "uuid-1", createSidebar: true))
+        _ = try #require(try setupProfileWithSidebar(in: home, name: "Two", uuid: "uuid-2", createSidebar: true))
+
+        let bkRoot = SyncEngine.backupRoot(for: runningMgr)
+        let backup = try SyncEngine.createBackupDirectory(in: bkRoot, stamp: "20260101_000000")
+        let backupOne = backup.appendingPathComponent("One")
+        try fm.createDirectory(at: backupOne, withIntermediateDirectories: true)
+        try writeCard(in: backupOne, sid: "A", title: "Card A", lastActivityAt: 1000)
+
+        let result = SyncEngine.restore(manager: runningMgr, from: backup)
+        #expect(result.ok == false)
+        #expect(result.output == "恢复要先退出 Claude App")
     }
 }

@@ -295,10 +295,11 @@ When **切换账号时自动同步** (Auto-sync on account switch) is enabled (d
 
 - Sync is skipped when fewer than two participating sides exist.
 - If an enabled Claude account's sidebar folder cannot be found, sync fails and follows the **同步失败时** (On sync failure) setting.
+- Before every change to the conversation list (a sync or a backup restore), the current list is backed up to `~/Claude/claude-list-sync-bak/列表同步_<timestamp>/`.
 
 ### Sync Menu Actions
 
-- **关闭 Claude 并立即同步** (Quit Claude and Sync Now): Prompts for confirmation, quits Claude Desktop, runs full synchronization, backs up pre-change folders/configs into `~/Claude/claude-list-sync-bak/列表同步_<timestamp>/`, and **leaves Claude closed** afterward (whether sync succeeds or fails).
+- **关闭 Claude 并立即同步** (Quit Claude and Sync Now): Prompts for confirmation, quits Claude Desktop, runs full synchronization, and **leaves Claude closed** afterward (whether sync succeeds or fails).
 - **预览同步…** (Preview Sync…): Runs a dry-run sync in the background without quitting Claude or changing files, displaying every planned addition, update, deletion, restoration, and folder-order copy. Also available via `"/Applications/Swivel Sync.app/Contents/MacOS/Swivel" --sync-preview` and `--sync-sides`.
 - **打开备份文件夹** (Open Backup Folder): Creates (if necessary) and opens `~/Claude/claude-list-sync-bak/` in Finder.
 
@@ -324,7 +325,8 @@ Opened via **通用设置…** (General Settings…) in the gear menu.
   - **同步删除（一边删了，其他边也删）** (Sync deletions, default on)
   - **完成后显示通知** (Show notification on completion, default off)
   - **备份保留最近 [5 / 10 / 20 / 50] 次** (Keep latest N backups; UI defaults to 10; automatic pruning begins once confirmed/saved)
-- **Bottom buttons**: **打开备份文件夹** (Open Backup Folder) and **立即同步** (Sync Now).
+- **Bottom buttons**: **恢复备份…** (Restore Backup), **打开备份文件夹** (Open Backup Folder) and **立即同步** (Sync Now).
+  - **恢复备份…** (Restore Backup): Pick a sync backup and bring every syncing account's conversation list back to that point in time. Conversations deleted after that point come back; conversations created after it are kept. Claude is quit first and reopened afterward.
 
 ### 9.3 CLI Settings (**CLI 设置…**)
 
@@ -483,7 +485,7 @@ Swivel Sync stores its own data under `~/Library/Application Support/Swivel/`:
 
 Other directories used:
 
-- `~/Claude/claude-list-sync-bak/`: Pre-change sidebar synchronization backups.
+- `~/Claude/claude-list-sync-bak/`: Backups taken before every change to the conversation list.
 - `~/.agy-homes/<name>/`: Isolated homes and login keychains for additional `agy` accounts.
 - `~/.local/bin/`: Symlinks to the command-line tools.
 

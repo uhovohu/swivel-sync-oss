@@ -28,4 +28,6 @@ final class ManagedWindow {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
+
+    func close() { window?.close() }
 }
