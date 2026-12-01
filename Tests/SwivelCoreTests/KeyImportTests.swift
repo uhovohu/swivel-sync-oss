@@ -31,11 +31,33 @@ struct KeyImportTests {
                 == .api(kind: .gemini, name: "AI Studio", day: nil, amount: nil, cpaUpstream: "custom"))
     }
 
+    @Test func parsesExaAndParallel() throws {
+        let expiry = try #require(APISource.parseExpiryDate("2027-01-31"))
+        let exa = try KeyImport.parse(["api", "exa", "Exa", "--balance", "12.5", "--amount", "10"])
+        #expect(exa == .api(kind: .exa, name: "Exa", day: nil, amount: 10, balance: 12.5, expiresAt: nil))
+        #expect(!exa.requiresSecret)
+
+        let parallel = try KeyImport.parse(["api", "parallel", "Parallel", "--expires", "2027-01-31"])
+        #expect(parallel == .api(kind: .parallel, name: "Parallel", day: nil, amount: nil, expiresAt: expiry))
+        #expect(!parallel.requiresSecret)
+        #expect(try KeyImport.parse(["api", "parallel", "Parallel"])
+                == .api(kind: .parallel, name: "Parallel", day: nil, amount: nil))
+    }
+
     @Test(arguments: [["gemini", "--balance", "nan"], ["gemini", "--expires", "2027-02-29"],
                       ["gemini", "--day", "11"], ["claude", "--balance", "73.84"]])
     func rejectsInvalidGeminiOptions(_ args: [String]) {
         #expect(throws: KeyImport.UsageError.self) {
             try KeyImport.parse(["api", args[0], "AI Studio"] + args.dropFirst())
+        }
+    }
+
+    @Test(arguments: [["exa", "--cpa-upstream", "x"], ["exa", "--expires", "2027-01-31"],
+                      ["exa", "--day", "11"], ["exa", "--amount", "0"],
+                      ["parallel", "--balance", "1"], ["parallel", "--day", "11"]])
+    func rejectsInvalidExaAndParallelOptions(_ args: [String]) {
+        #expect(throws: KeyImport.UsageError.self) {
+            try KeyImport.parse(["api", args[0], "Test"] + args.dropFirst())
         }
     }
 

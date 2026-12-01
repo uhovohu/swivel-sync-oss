@@ -158,7 +158,7 @@ struct ClaudeUsageCommandTests {
                 "subscriptionWindows": [
                     {"window": "5h", "remainingFraction": 0, "resetTime": reset},
                     {"window": "7d", "remainingFraction": 0.75, "resetTime": "2026-12-06T12:00:00Z"},
-                    {"window": "1M", "remainingFraction": 1, "resetTime": "2026-12-29T12:00:00Z"}],
+                    {"window": "M", "remainingFraction": 1, "resetTime": "2026-12-29T12:00:00Z"}],
                 "cooldowns": [
                     {"model": "5h", "until": reset},
                     {"model": "7d", "until": "2026-11-29T11:00:00Z"}]},
@@ -172,7 +172,7 @@ struct ClaudeUsageCommandTests {
             "  Go Account  刚刚",
             "    5h     100%  重置 3h  限流中",
             "    7d      25%  重置 7d",
-            "    1M       0%  重置 30d",
+            "    M        0%  重置 30d",
             "  Invalid Account  尚未查询",
             "    上次查询失败：密钥无效",
             "",

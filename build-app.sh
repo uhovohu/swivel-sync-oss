@@ -2,7 +2,7 @@
 # Build Swivel as a proper .app bundle.
 #
 # Usage:
-#   ./build-app.sh                    Build into ./build/Swivel.app
+#   ./build-app.sh                    Build into ./build/Swivel Sync.app
 #   ./build-app.sh --install          Also copy into /Applications (replaces if present)
 #   ./build-app.sh --notarize         Build + notarize + staple (needs NOTARY_PROFILE)
 #   ./build-app.sh --release          Build [+ notarize] + zip + emit SHA-256
@@ -41,11 +41,7 @@ if [[ -z "${MARKETING_VERSION:-}" ]]; then
     MARKETING_VERSION="${MARKETING_VERSION:-0.0.0}"
 fi
 if [[ -z "${BUILD_NUMBER:-}" ]]; then
-    if git rev-parse --git-dir >/dev/null 2>&1; then
-        BUILD_NUMBER="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
-    else
-        BUILD_NUMBER="1"
-    fi
+    BUILD_NUMBER="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 fi
 
 echo "==> Compiling Swivel ${MARKETING_VERSION} (build ${BUILD_NUMBER})"
@@ -59,8 +55,7 @@ fi
 
 echo "==> Assembling ${APP_NAME}.app"
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS"
-mkdir -p "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/bin"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/${APP_NAME}"
 
@@ -75,16 +70,14 @@ else
 fi
 
 # Swivel Sync: monochrome menu bar icons (template images).
-if [[ -f Resources/MenuBarIcon.png ]]; then
-    cp Resources/MenuBarIcon.png "$APP_DIR/Contents/Resources/MenuBarIcon.png"
-fi
-if [[ -f Resources/MenuBarSync.png ]]; then
-    cp Resources/MenuBarSync.png "$APP_DIR/Contents/Resources/MenuBarSync.png"
-fi
+for icon in MenuBarIcon.png MenuBarSync.png; do
+    if [[ -f "Resources/$icon" ]]; then
+        cp "Resources/$icon" "$APP_DIR/Contents/Resources/$icon"
+    fi
+done
 
 # Swivel Sync: the command-line quota queries ship inside the app, so the
 # commands come and update with it. ~/.local/bin links point here.
-mkdir -p "$APP_DIR/Contents/Resources/bin"
 for f in claude-usage cli-usage cpa-usage api-usage agy-account _quota_usage.py; do
     cp "scripts/$f" "$APP_DIR/Contents/Resources/bin/$f"
 done
@@ -150,9 +143,7 @@ fi
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
     echo "==> Signing with: $SIGN_IDENTITY"
-    SIGN_FLAGS=(--force --options runtime --timestamp --sign "$SIGN_IDENTITY")
-
-    codesign "${SIGN_FLAGS[@]}" "$APP_DIR"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
 
     codesign --verify --strict --verbose=2 "$APP_DIR" 2>&1 | sed 's/^/    /'
 else
@@ -235,9 +226,7 @@ case "${1:-}" in
         fi
         if [[ -n "${NOTARY_PROFILE:-}" && -n "$SIGN_IDENTITY" ]]; then
             echo "==> Notarizing $DMG_NAME"
-            DMG_NOTARY_ARGS=(--keychain-profile "$NOTARY_PROFILE")
-            [[ -n "${NOTARY_KEYCHAIN:-}" ]] && DMG_NOTARY_ARGS+=(--keychain "$NOTARY_KEYCHAIN")
-            xcrun notarytool submit "$DMG_PATH" "${DMG_NOTARY_ARGS[@]}" --wait
+            xcrun notarytool submit "$DMG_PATH" "${NOTARY_ARGS[@]}" --wait
             xcrun stapler staple "$DMG_PATH"
         fi
         DMG_SHA="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"

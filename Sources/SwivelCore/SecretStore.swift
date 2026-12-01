@@ -4,15 +4,12 @@ import Security
 /// CPA and API credentials share one item, separate from Claude's Safe Storage.
 /// Reading is lazy so opening the ordinary Claude page never touches Keychain.
 final class SecretStore {
-    private let service = "com.uhovohu.swivel-sync.secrets"
-    private let account = "secrets"
     private var cachedSecrets: [String: String]?
-
-    private var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account]
-    }
+    private let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.uhovohu.swivel-sync.secrets",
+        kSecAttrAccount as String: "secrets"
+    ]
 
     /// Forget what was read: another process (`Swivel --set-key`) may have
     /// changed the item.
@@ -26,25 +23,19 @@ final class SecretStore {
         try ConfigurationFileLock.withLock(at: ConfigurationFileLock.root.appendingPathComponent("secrets.lock")) {
             // Another process may have added a pending import since our last read.
             invalidate()
-            try setLocked(secret, for: id)
+            var secrets = try read()
+            secrets[id] = secret
+            let data = try JSONEncoder().encode(secrets)
+            var status = SecItemUpdate(query as CFDictionary,
+                                       [kSecValueData as String: data] as CFDictionary)
+            if status == errSecItemNotFound {
+                var item = query
+                item[kSecValueData as String] = data
+                status = SecItemAdd(item as CFDictionary, nil)
+            }
+            guard status == errSecSuccess else { throw SecretError.operation(status) }
+            cachedSecrets = secrets
         }
-    }
-
-    private func setLocked(_ secret: String?, for id: String) throws {
-        var secrets = try read()
-        secrets[id] = secret
-        let data = try JSONEncoder().encode(secrets)
-        let status = SecItemUpdate(query as CFDictionary,
-                                   [kSecValueData as String: data] as CFDictionary)
-        if status == errSecItemNotFound {
-            var item = query
-            item[kSecValueData as String] = data
-            let added = SecItemAdd(item as CFDictionary, nil)
-            guard added == errSecSuccess else { throw SecretError.operation(added) }
-        } else if status != errSecSuccess {
-            throw SecretError.operation(status)
-        }
-        cachedSecrets = secrets
     }
 
     private func read() throws -> [String: String] {

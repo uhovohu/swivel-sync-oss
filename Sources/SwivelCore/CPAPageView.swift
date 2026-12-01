@@ -7,10 +7,10 @@ struct CPAPageView: View {
         let result: CPAResult?
         var isListing = false
         var isEnabled: (String) -> Bool = { _ in true }
-        var isQuerying: (String) -> Bool = { _ in false }
-        var refresh: ((String) -> Bool)? = nil
+        let isQuerying: (String) -> Bool
+        let refresh: (String) -> Bool
         var move: ((String, Int) -> Void)? = nil
-        var toggle: ((String) -> Void)? = nil
+        let toggle: (String) -> Void
     }
 
     private let groups: [Group]
@@ -74,8 +74,6 @@ struct CPAPageView: View {
                     .padding(.vertical, style.emptyPadding)
                 }
                 ForEach(groups) { group in
-                    // A line between one CPA and the next; each CPA is then
-                    // laid out the same way (title, then its accounts).
                     if group.id != groups.first?.id {
                         // 12 pt from the popover edges, like every other divider in the panel.
                         Divider()
@@ -95,16 +93,7 @@ struct CPAPageView: View {
     private func quotaGroup(_ group: Group) -> some View {
         let result = group.result
         return VStack(alignment: .leading, spacing: style.groupAccountsGap) {
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                Text(group.name)
-                    .font(style.groupFont).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 0)
-                Text(groupDetail(result))
-                    .font(style.groupDetailFont)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .padding(.trailing, style.rightInset)
-            }
+            style.sectionHeader(group.name, count: result?.accounts.count ?? 0, time: result?.fetchedAt)
             VStack(alignment: .leading, spacing: style.accountGap) {
                 if let error = result?.error {
                     Text(error).font(style.detailFont).foregroundStyle(.secondary)
@@ -118,20 +107,15 @@ struct CPAPageView: View {
                     CPAAccountView(account: account, collapseKey: group.id + "/" + account.id, style: style,
                                    usageEnabled: group.isEnabled(account.id),
                                    isQuerying: group.isQuerying(account.id),
-                                   refresh: group.refresh.map { refresh in { refresh(account.id) } },
+                                   refresh: { group.refresh(account.id) },
                                    move: group.move.map { move in { move(account.id, $0) } },
-                                   toggleUsage: group.toggle.map { toggle in { toggle(account.id) } })
+                                   toggleUsage: { group.toggle(account.id) })
                 }
             }
         }
         .padding(.top, style.groupTop)
     }
 
-    private func groupDetail(_ result: CPAResult?) -> String {
-        // The time is the oldest query time among this CPA's accounts.
-        let count = result?.accounts.count ?? 0
-        return "\(count) 账号 · \(result?.fetchedAt.map { QuotaRecordStore.clock($0) } ?? "—")"
-    }
 }
 
 struct CPAAccountView: View {
@@ -141,7 +125,7 @@ struct CPAAccountView: View {
     let usageEnabled: Bool
     let isQuerying: Bool
     /// Starts a refresh from this row; true if a query really started.
-    let refresh: (() -> Bool)?
+    let refresh: () -> Bool
     let move: ((Int) -> Void)?
     let toggleUsage: (() -> Void)?
     @State private var hovering = false
@@ -184,12 +168,12 @@ struct CPAAccountView: View {
                 // Quick responses carry the batch timestamp even on account errors.
                 if account.fetchedAt == nil || (isQuick && account.error != nil && account.groups.isEmpty) {
                     // Disabled accounts retain old data, but add no empty-state text.
-                    if usageEnabled && account.error != nil {
+                    if usageEnabled, let error = account.error {
                         Text("这次没查到").font(style.detailFont).foregroundStyle(.secondary)
-                            .help(account.error ?? "")
+                            .help(error)
                     }
                 } else if account.kind.lowercased() == "xai", account.groups.allSatisfy({ $0.buckets.isEmpty }) {
-                    HStack(spacing: style.labelBarGap) {
+                    HStack(spacing: style.columnGap) {
                         Text("7d").font(style.labelFont).frame(width: style.labelWidth, alignment: .trailing)
                         Text("本周还没用过").font(style.detailFont)
                     }
@@ -243,7 +227,7 @@ struct CPAAccountView: View {
                     .lineLimit(1)
                     .frame(width: style.rowTimeWidth, alignment: .trailing)
                     .help(account.error.map { "上次查询失败：\($0)" } ?? "")
-                if usageEnabled, let refresh {
+                if usageEnabled {
                     RefreshButton(style: style, busy: isQuerying,
                                   rowIcon: (style.chevronFont, style.chevronWidth, style.chevronHeight),
                                   action: refresh)
@@ -261,7 +245,7 @@ struct CPAAccountView: View {
                 }
                 .buttonStyle(.plain)
                 .help(collapsed ? "展开" : "收起")
-                if move != nil || toggleUsage != nil { manageMenu }
+                manageMenu
             }
             .frame(width: style.rowManagementWidth, height: style.chevronHeight, alignment: .trailing)
         }
@@ -302,28 +286,29 @@ struct CPAAccountView: View {
         return raw
     }
 
+    private var usesStandardWindows: Bool {
+        ["codex", "antigravity", "gemini-web2api", "claude", "xai"].contains(account.kind.lowercased())
+    }
+
     private func orderedBuckets(_ buckets: [CPAQuotaBucket]) -> [CPAQuotaBucket] {
-        guard ["codex", "antigravity", "gemini-web2api", "claude", "xai"].contains(account.kind.lowercased()) else { return buckets }
+        guard usesStandardWindows else { return buckets }
         let rank = ["five_hour": 0, "weekly": 1, "seven_day": 1, "seven_day_fable": 2]
-        return buckets.enumerated().sorted {
-            let lhs = rank[$0.element.window, default: 3]
-            let rhs = rank[$1.element.window, default: 3]
-            return lhs == rhs ? $0.offset < $1.offset : lhs < rhs
-        }.map(\.element)
+        return buckets.sorted { rank[$0.window, default: 3] < rank[$1.window, default: 3] }
     }
 
     private func label(_ window: String) -> String {
-        guard ["codex", "antigravity", "gemini-web2api", "claude", "xai"].contains(account.kind.lowercased()) else { return window }
+        guard usesStandardWindows else { return window }
         switch window {
         case "five_hour": return "5h"
         case "weekly", "seven_day": return "7d"
         case "seven_day_fable": return "Fable"
+        case "monthly": return "M"
         default: return window
         }
     }
 }
 
-struct QuotaBucketRow: View {
+private struct QuotaBucketRow: View {
     let bucket: CPAQuotaBucket
     let label: String
     let style: CPAStyle
@@ -340,7 +325,7 @@ struct QuotaBucketRow: View {
                 .foregroundStyle(.secondary)
                 .fixedSize()
                 .frame(width: style.labelWidth, alignment: .trailing)
-                .padding(.trailing, style.labelBarGap)
+                .padding(.trailing, style.columnGap)
             GeometryReader { geometry in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color(.quaternaryLabelColor))

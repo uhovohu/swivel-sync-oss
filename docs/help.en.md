@@ -29,7 +29,7 @@ Swivel Sync is a macOS menu bar utility designed for the following tasks:
 
 - **Switching Claude Desktop accounts**: Saves a local snapshot of each Claude account's session and preferences so you can switch from the menu bar panel without signing out each time.
 - **Conversation sync between accounts**: Code mode conversations in Claude Desktop are synced across accounts (including third-party mode `Claude-3p`), so every account sees the same conversations. **On by default**: every account switch syncs first and is cancelled if the sync fails, and a conversation deleted in one account is deleted in the others. Each of these can be turned off in **同步设置…** (Sync Settings…).
-- **Switching third-party inference gateways (Gateway)**: Switches Claude Desktop between the official Claude service and Anthropic-compatible third-party inference gateways, and reports per-gateway token usage from local transcripts.
+- **Switching third-party inference gateways (Gateway)**: Switches Claude Desktop between the official Claude service and Anthropic-compatible third-party inference gateways, and reports per-gateway token usage from Claude Desktop’s local usage ledger.
 - **Viewing multi-provider usage and balances**: Displays stored subscription quotas and API balances on the **Claude**, **CLI**, **CPA**, and **API** pages and through companion command-line scripts.
 
 What Swivel Sync **does not** do:
@@ -216,7 +216,7 @@ Each gateway row shows a color swatch, name, hover controls (collapse chevron an
 
 **Gateway usage statistics**:
 
-- **Data source**: Read entirely offline from Claude Code's local transcript files (`~/.claude/projects`, including `subagents/*.jsonl`) modified within the last 7 days. Counts only entries where `entrypoint` is `claude-desktop`, summing `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens`. No network requests or estimates are used.
+- **Data source**: Claude Desktop’s local gateway usage ledger (`Claude-3p/local-agent-mode-sessions/*/*/usage-ledger/*.ndjson`). Every origin counts. Each model’s total sums `inputTokens`, `outputTokens`, `cacheReadTokens`, and `cacheWriteTokens`.
 - **Attribution and time windows**: Each record is attributed to whichever gateway was active at that timestamp in `gateway-history.json`. Official periods and time before any recorded switch are not credited to any gateway.
   - **1d**: Cumulative tokens since midnight today in the system time zone.
   - **7d**: Cumulative tokens over the rolling last 7 days (168 hours).
@@ -253,9 +253,9 @@ The **CPA** page displays subscription account quotas fetched through configured
 
 ### Quick Groups
 
-- Quick groups display Amazon Quick session (`S`) and monthly (`1M`) usage. They are configured via `--set-key quick` (see Section 13) rather than the CPA Settings window.
+- Quick groups display Amazon Quick session (`S`) and monthly (`M`) usage. They are configured via `--set-key quick` (see Section 13) rather than the CPA Settings window.
 - Quick groups appear after all CPA groups, preserving the configured name's original letter case; the footer updates to `N CPA · M Quick`.
-- Rows reuse the CPA layout, displaying plan labels (e.g., `Plus 试用` (Plus Trial)), `S` and `1M` buckets (countdowns shown even at 0%), and an active session cooldown line (`冷却：会话 到 HH:mm（还有 N 分钟）`).
+- Rows reuse the CPA layout, displaying plan labels (e.g., `Plus 试用` (Plus Trial)), `S` and `M` buckets (countdowns shown even at 0%), and an active session cooldown line (`冷却：会话 到 HH:mm（还有 N 分钟）`).
 - Because one request returns all accounts for a Quick source, clicking any row's refresh button refreshes the entire Quick group, subject to a three-minute interval per group. If every account in a Quick group has **查询用量** (Query Usage) turned off, refreshes skip that group.
 
 ---
@@ -264,7 +264,7 @@ The **CPA** page displays subscription account quotas fetched through configured
 
 The **API** page has two parts: the progress-bar section on top shows subscription quotas measured in percent (currently **OpenCode Go**); the balance section below shows API account balances and grant remainders. A part with nothing configured is hidden, and a divider separates them when both are present.
 
-- **OpenCode Go (progress-bar section)**: Queries `https://opencode.ai/inference/go/v1/usage` and shows three rows per entry, `5h` (5-hour window), `7d` (weekly, resets Monday 00:00 UTC) and `1M` (monthly, resets on the renewal day), styled like the CPA page's subscription quotas: bar, used percentage and reset countdown. A rate-limited window shows an orange **限流中** (Rate limited) in place of its countdown. An invalid key shows **密钥无效** (Invalid key); no Go subscription, or a key outside its scope, shows **没有 Go 订阅，或密钥不在覆盖范围**. The account balance (credits) has no public API and is not shown.
+- **OpenCode Go (progress-bar section)**: Queries `https://opencode.ai/inference/go/v1/usage` and shows three rows per entry, `5h` (5-hour window), `7d` (weekly, resets Monday 00:00 UTC) and `M` (monthly, resets on the renewal day), styled like the CPA page's subscription quotas: bar, used percentage and reset countdown. A rate-limited window shows an orange **限流中** (Rate limited) in place of its countdown. An invalid key shows **密钥无效** (Invalid key); no Go subscription, or a key outside its scope, shows **没有 Go 订阅，或密钥不在覆盖范围**. The account balance (credits) has no public API and is not shown.
 
 The balance section sits under the **API 余额** (API Balances) header, with the oldest successful query time across all configured API entries on the right (`—` if none have been fetched).
 
@@ -561,7 +561,7 @@ No network request was due. Common causes:
 
 ### Gateway shows `No usage in 7d` or tokens are missing
 
-- Gateway usage reads only local Claude Code transcripts (`~/.claude/projects`) modified in the last 7 days with `entrypoint` set to `claude-desktop`, credited only to periods switched through Swivel Sync.
+- Gateway usage is read from Claude Desktop’s local usage ledger and credited only to gateway periods recorded by Swivel Sync.
 - If `Claude-3p`'s deployment mode or config library was modified outside Swivel after Swivel's last switch, all usage since that switch is intentionally excluded.
 
 ---

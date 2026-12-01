@@ -1,13 +1,5 @@
 import Foundation
 
-/// One Claude Desktop reply, from Claude Code's local transcripts.
-struct UsageRecord: Equatable, Sendable {
-    let id: String
-    let time: Date
-    let model: String
-    let tokens: Int
-}
-
 /// One model's tokens on one gateway.
 struct GatewayModelUsage: Equatable, Sendable {
     let model: String
@@ -15,113 +7,55 @@ struct GatewayModelUsage: Equatable, Sendable {
     var week: Int
 }
 
-/// Token use per gateway, read only from local transcript files
-/// (`~/.claude/projects`). No network, no estimates.
-final class GatewayUsageScanner: @unchecked Sendable {
-    private struct Cached {
-        let modified: Date
-        let size: Int
-        let records: [String: UsageRecord]
-    }
-    private var cache: [String: Cached] = [:]
-    private let lock = NSLock()
-    private let projects: URL
+enum GatewayUsageScanner {
+    private struct LedgerEntry: Decodable {
+        let ts: Double
+        let models: [String: Tokens]
 
-    init(projects: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")) {
-        self.projects = projects
-    }
-
-    /// Desktop replies in files changed during the last 7 days, one per
-    /// message id. Unchanged files come from the cache.
-    func records(now: Date = Date()) -> [UsageRecord] {
-        lock.lock()
-        defer { lock.unlock() }
-        let cutoff = now.addingTimeInterval(-7 * 86400)
-        var fresh: [String: Cached] = [:]
-        var merged: [String: UsageRecord] = [:]
-        for file in transcriptFiles() {
-            guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-                  let modified = values.contentModificationDate, modified >= cutoff else { continue }
-            let size = values.fileSize ?? 0
-            let entry: Cached
-            if let old = cache[file.path], old.modified == modified, old.size == size {
-                entry = old
-            } else {
-                entry = Cached(modified: modified, size: size,
-                               records: (try? Data(contentsOf: file)).map(Self.parse) ?? [:])
-            }
-            fresh[file.path] = entry
-            merged.merge(entry.records) { $0.time >= $1.time ? $0 : $1 }
+        struct Tokens: Decodable {
+            let inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: Int
+            var total: Int { inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens }
         }
-        cache = fresh
-        return Array(merged.values)
     }
 
-    private func transcriptFiles() -> [URL] {
-        let fm = FileManager.default
-        func children(_ dir: URL) -> [URL] {
-            (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
-        }
-        var files: [URL] = []
-        for project in children(projects) {
-            for item in children(project) {
-                if item.pathExtension == "jsonl" {
-                    files.append(item)
-                } else {
-                    files += children(item.appendingPathComponent("subagents")).filter { $0.pathExtension == "jsonl" }
+    static func usage(sessions: URL, history: [GatewayPeriod], untrustedSince: Date? = nil,
+                      now: Date = Date()) -> [String: [GatewayModelUsage]] {
+        let weekStart = now.addingTimeInterval(-7 * 86400)
+        let dayStart = Calendar.current.startOfDay(for: now)
+        let periods = history.sorted { $0.at < $1.at }
+        let decoder = JSONDecoder()
+        var totals: [String: [String: GatewayModelUsage]] = [:]
+        for file in ledgerFiles(in: sessions, modifiedSince: weekStart.addingTimeInterval(-86400)) {
+            guard let data = try? Data(contentsOf: file) else { continue }
+            for line in data.split(separator: UInt8(ascii: "\n")) {
+                guard let entry = try? decoder.decode(LedgerEntry.self, from: line) else { continue }
+                let time = Date(timeIntervalSince1970: entry.ts / 1000)
+                guard time >= weekStart, time <= now else { continue }
+                if let untrustedSince, time >= untrustedSince { continue }
+                guard let gateway = periods.last(where: { $0.at <= time })?.gateway else { continue }
+                for (model, tokens) in entry.models where tokens.total > 0 {
+                    var usage = totals[gateway]?[model] ?? GatewayModelUsage(model: model, day: 0, week: 0)
+                    usage.week += tokens.total
+                    if time >= dayStart { usage.day += tokens.total }
+                    totals[gateway, default: [:]][model] = usage
                 }
             }
-        }
-        return files
-    }
-
-    /// Desktop lines with usage; a reply written several times keeps its last line.
-    static func parse(_ data: Data) -> [String: UsageRecord] {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoPlain = ISO8601DateFormatter()
-        let marker = Data("claude-desktop".utf8)
-        var result: [String: UsageRecord] = [:]
-        for line in data.split(separator: UInt8(ascii: "\n")) where line.range(of: marker) != nil {
-            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                  obj["entrypoint"] as? String == "claude-desktop",
-                  let message = obj["message"] as? [String: Any],
-                  let usage = message["usage"] as? [String: Any],
-                  let id = message["id"] as? String,
-                  let stamp = obj["timestamp"] as? String,
-                  let time = iso.date(from: stamp) ?? isoPlain.date(from: stamp) else { continue }
-            let tokens = ["input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
-                .reduce(0) { $0 + ((usage[$1] as? NSNumber)?.intValue ?? 0) }
-            if tokens == 0 { result[id] = nil; continue }
-            result[id] = UsageRecord(id: id, time: time, model: message["model"] as? String ?? "?", tokens: tokens)
-        }
-        return result
-    }
-
-    /// Credit each record to the gateway in use at its time. Official periods,
-    /// time before any record, and time since `untrustedSince` count for no one.
-    /// Each gateway's models are sorted by 7-day tokens, largest first.
-    static func attribute(_ records: [UsageRecord], history: [GatewayPeriod], untrustedSince: Date?,
-                          now: Date, dayStart: Date) -> [String: [GatewayModelUsage]] {
-        let periods = history.sorted { $0.at < $1.at }
-        let weekStart = now.addingTimeInterval(-7 * 86400)
-        var totals: [String: [String: GatewayModelUsage]] = [:]
-        for record in records where record.time >= weekStart && record.time <= now {
-            if let untrustedSince, record.time >= untrustedSince { continue }
-            guard let gateway = periods.last(where: { $0.at <= record.time })?.gateway else { continue }
-            var usage = totals[gateway, default: [:]][record.model] ?? GatewayModelUsage(model: record.model, day: 0, week: 0)
-            usage.week += record.tokens
-            if record.time >= dayStart { usage.day += record.tokens }
-            totals[gateway, default: [:]][record.model] = usage
         }
         return totals.mapValues { $0.values.sorted { ($0.week, $1.model) > ($1.week, $0.model) } }
     }
 
-    /// Local midnight today (system time zone).
-    static func beijingDayStart(_ now: Date) -> Date {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        return calendar.startOfDay(for: now)
+    private static func ledgerFiles(in sessions: URL, modifiedSince cutoff: Date) -> [URL] {
+        func children(_ dir: URL) -> [URL] {
+            (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        }
+        return children(sessions).flatMap(children).flatMap { session in
+            children(session.appendingPathComponent("usage-ledger")).filter { file in
+                guard file.pathExtension == "ndjson",
+                      let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                else { return false }
+                return modified >= cutoff
+            }
+        }
     }
 
     /// `claude-opus-5-5` → `Opus 5.5`, `claude-haiku-4-5-20251001` → `Haiku 4.5`;

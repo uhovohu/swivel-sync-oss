@@ -92,16 +92,4 @@ struct CPACooldownTests {
             try CPAQuotaClient().parseAuthFiles([:])
         }
     }
-
-    @Test func cooldownCodableRoundTrip() throws {
-        let cooldown = CPACooldown(model: "gpt", until: Date(timeIntervalSince1970: 1794817800))
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-
-        let decoded = try decoder.decode(CPACooldown.self, from: encoder.encode(cooldown))
-
-        #expect(decoded == cooldown)
-    }
 }

@@ -37,6 +37,18 @@ struct KeyImportQueueTests {
         return root
     }
 
+    /// A real on-disk layout (state + quota files under Library/Application Support)
+    /// with a store wired to the given secrets, as the app constructs it.
+    @MainActor
+    private func makeStore(secrets: any CPAStoreSecrets) throws -> (root: URL, manager: ProfileManager, records: QuotaRecordStore, store: CPAStore) {
+        let home = try fixture()
+        let root = home.appendingPathComponent("Library/Application Support/Swivel")
+        let manager = ProfileManager(home: home)
+        let records = QuotaRecordStore(url: root.appendingPathComponent("quota-records.json"))
+        let store = CPAStore(manager: manager, secrets: secrets, records: records)
+        return (root, manager, records, store)
+    }
+
     @Test func cliOnlyQueuesConfigurationAndPreservesStateAndQuota() throws {
         let root = try fixture()
         let state = Data(#"{"active":"work","apiSources":[{"id":"existing","kind":"deepseek","name":"test"}]}"#.utf8)
@@ -85,12 +97,8 @@ struct KeyImportQueueTests {
     }
 
     @Test @MainActor func emptyInputUpdatesSettingsWithoutAccessingKeys() throws {
-        let home = try fixture()
-        let root = home.appendingPathComponent("Library/Application Support/Swivel")
-        let manager = ProfileManager(home: home)
-        let records = QuotaRecordStore(url: root.appendingPathComponent("quota-records.json"))
         let secrets = CachingTestSecrets()
-        let store = CPAStore(manager: manager, secrets: secrets, records: records)
+        let (root, manager, _, store) = try makeStore(secrets: secrets)
         let cpa = CPASource(id: "cpa-test", name: "test", baseURL: "https://old.invalid")
         let api = APISource(id: "api-test", kind: .openAI, name: "test", grantDay: 1, grantAmount: 10)
         try store.save(source: cpa, secret: "cpa-key")
@@ -136,12 +144,8 @@ struct KeyImportQueueTests {
     }
 
     @Test @MainActor func quickImportsAndUpdatesByName() throws {
-        let home = try fixture()
-        let root = home.appendingPathComponent("Library/Application Support/Swivel")
-        let manager = ProfileManager(home: home)
-        let records = QuotaRecordStore(url: root.appendingPathComponent("quota-records.json"))
         let secrets = ImportTestSecrets()
-        let store = CPAStore(manager: manager, secrets: secrets, records: records)
+        let (root, _, _, store) = try makeStore(secrets: secrets)
         let queue = KeyImportQueue(root: root)
         func submit(_ address: String, key: String) throws -> KeyImportRequest {
             let target = try KeyImport.parse(["quick", "Quick Test", address])
@@ -161,12 +165,8 @@ struct KeyImportQueueTests {
     }
 
     @Test @MainActor func geminiOnlyResetsBillingStartOnABalanceUpdate() throws {
-        let home = try fixture()
-        let root = home.appendingPathComponent("Library/Application Support/Swivel")
-        let manager = ProfileManager(home: home)
-        let records = QuotaRecordStore(url: root.appendingPathComponent("quota-records.json"))
         let secrets = CachingTestSecrets()
-        let store = CPAStore(manager: manager, secrets: secrets, records: records)
+        let (root, manager, _, store) = try makeStore(secrets: secrets)
         let settings = CPASettingsModel(store: store, section: .api, importRoot: root)
         let queue = KeyImportQueue(root: root)
         let cpas = ["first", "second"].map { CPASource(id: $0, name: $0, baseURL: "https://\($0).invalid") }
@@ -217,6 +217,46 @@ struct KeyImportQueueTests {
         #expect(secrets.itemWrites == 0)
     }
 
+    @Test @MainActor func exaRequiresBothAmountsAndPreservesMonthlyGrantOnUpdate() throws {
+        let secrets = CachingTestSecrets()
+        let (root, manager, _, store) = try makeStore(secrets: secrets)
+        let queue = KeyImportQueue(root: root)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        func submit(_ args: [String], at now: Date) throws {
+            _ = try queue.submit(KeyImport.parse(["api", "exa", "Exa"] + args), secret: "",
+                                 readSecret: { try secrets.secret(for: $0) },
+                                 writeSecret: { try secrets.set($1, for: $0) }, now: now)
+        }
+
+        #expect(throws: KeyImport.UsageError.self) { try submit(["--balance", "12.5"], at: start) }
+        #expect(throws: KeyImport.UsageError.self) { try submit(["--amount", "10"], at: start) }
+
+        try submit(["--balance", "12.5", "--amount", "10"], at: start)
+        try KeyImport.applyPending(to: store, root: root)
+        var source = try #require(manager.apiSources().first)
+        #expect(source.balance == 12.5)
+        #expect(source.grantAmount == 10)
+        #expect(source.balanceSetAt == start)
+        #expect(source.expiresAt == nil)
+
+        let next = start.addingTimeInterval(120)
+        try submit(["--balance", "15"], at: next)
+        try KeyImport.applyPending(to: store, root: root)
+        source = try #require(manager.apiSources().first)
+        #expect(source.balance == 15)
+        #expect(source.grantAmount == 10)
+        #expect(source.balanceSetAt == next)
+
+        try submit(["--amount", "20"], at: next.addingTimeInterval(120))
+        try KeyImport.applyPending(to: store, root: root)
+        source = try #require(manager.apiSources().first)
+        #expect(source.balance == 15)
+        #expect(source.grantAmount == 20)
+        #expect(source.balanceSetAt == next)
+        #expect(secrets.secretReads == 0)
+        #expect(secrets.itemWrites == 0)
+    }
+
     @Test func stateMigratesLegacyUpstreamsToTheExistingCPAIDs() throws {
         let manager = ProfileManager(home: try fixture())
         let cpas = ["first", "second"].map { CPASource(id: $0, name: $0, baseURL: "https://\($0).invalid") }
@@ -238,12 +278,8 @@ struct KeyImportQueueTests {
     }
 
     @Test @MainActor func appAppliesImportAndRefreshesSettings() throws {
-        let home = try fixture()
-        let root = home.appendingPathComponent("Library/Application Support/Swivel")
-        let manager = ProfileManager(home: home)
-        let records = QuotaRecordStore(url: root.appendingPathComponent("quota-records.json"))
         let secrets = ImportTestSecrets()
-        let store = CPAStore(manager: manager, secrets: secrets, records: records)
+        let (root, manager, records, store) = try makeStore(secrets: secrets)
         let source = APISource(id: "api-test", kind: .deepseek, name: "test")
         try store.save(api: source, secret: "old-key")
         try manager.setStateValue("activeProfile", "keep-current-profile")
@@ -268,12 +304,8 @@ struct KeyImportQueueTests {
     }
 
     @Test @MainActor func settingsReloadReadsSharedKeychainItemOnce() throws {
-        let home = try fixture()
-        let root = home.appendingPathComponent("Library/Application Support/Swivel")
-        let manager = ProfileManager(home: home)
-        let records = QuotaRecordStore(url: root.appendingPathComponent("quota-records.json"))
         let secrets = CachingTestSecrets()
-        let store = CPAStore(manager: manager, secrets: secrets, records: records)
+        let (root, _, _, store) = try makeStore(secrets: secrets)
         for index in 0..<3 {
             try store.save(api: APISource(id: "api-\(index)", kind: .deepseek, name: "test \(index)"), secret: "key-\(index)")
         }
@@ -287,6 +319,4 @@ struct KeyImportQueueTests {
         #expect(secrets.itemReads == before + 2)
         #expect(model.secrets["api-1"] == "cli-key")
     }
-
-
 }

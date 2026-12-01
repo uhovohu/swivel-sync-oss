@@ -56,8 +56,7 @@ struct LocalLoginTests {
         configuration.protocolClasses = [LocalPreparationURLProtocol.self]
         let client = CPAQuotaClient(session: URLSession(configuration: configuration))
         let login = try #require(LocalLogin.registry.first)
-        let file = CPAAuthFile(id: login.id, kind: login.kind, email: "", authIndex: "")
-        let prepared = try await login.prepare(file, "token-for-test", client)
+        let prepared = try await login.prepare(token: "token-for-test", client: client)
         #expect(prepared.projectID == "fixture-project")
     }
 

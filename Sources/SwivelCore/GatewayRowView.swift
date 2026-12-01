@@ -49,7 +49,6 @@ struct GatewayRowView: View {
             Text(GatewayUsageScanner.modelName(usage.model))
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
-                .truncationMode(.tail)
                 .frame(width: 64, alignment: .leading)
                 .help(usage.model)
             Text("1d").foregroundStyle(.tertiary)
@@ -68,11 +67,10 @@ struct GatewayRowView: View {
 
     private var primaryLine: some View {
         HStack(spacing: 8) {
-            swatch
+            rowColorSwatch(gateway.colorHex)
             Text(gateway.name)
                 .font(.system(size: 12, weight: isActive ? .bold : .regular))
                 .lineLimit(1)
-                .truncationMode(.tail)
             Spacer(minLength: 8)
             // Takes no width at rest, so the name shows in full.
             trailingAccessory
@@ -89,10 +87,6 @@ struct GatewayRowView: View {
             inactiveHelp: "切换到 \(gateway.name)",
             switchAction: { actions.switchToGateway(gateway.id) }
         )
-    }
-
-    private var swatch: some View {
-        rowColorSwatch(gateway.colorHex)
     }
 
     private var trailingAccessory: some View {

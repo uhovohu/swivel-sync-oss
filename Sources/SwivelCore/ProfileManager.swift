@@ -115,43 +115,21 @@ final class ProfileManager: @unchecked Sendable {
     private static let manifestFileName = ".swivel-manifest.json"
     private static let manifestVersion = 1
 
-    // Items inside the Claude folder we explicitly do NOT copy during
-    // snapshot, and do NOT wipe or overwrite during restore. Falls into four groups:
-    //
-    // 1. **Claude Code state** — belongs to the CLI, not the GUI. Users
-    //    don't want terminal sessions swapped with GUI accounts.
-    //
-    // 2. **Huge device-level data** — VM bundles and the Chromium HTTP
-    //    cache add up to ~11 GB+ on a typical install. None of it is
-    //    session-critical (the web cache rebuilds; VM images are
-    //    per-device, not per-account). Copying + hashing it made
-    //    switches take many seconds; excluding it drops snapshot size
-    //    by ~1200× to a few MB of actual session data.
-    //
-    // 3. **Ephemeral caches** — GPU shader caches, Dawn caches,
-    //    compressed-dictionary caches. All rebuild on demand. No
-    //    reason to carry them across a profile switch.
-    //
-    // 4. **Shared Desktop config** — claude_desktop_config.json (MCP
-    //    servers and app preferences) stays one copy for every account.
-    //
-    // What IS still snapshotted (the important set): Cookies,
-    // IndexedDB, Local Storage, Session Storage, Partitions,
-    // WebStorage, config.json, plist, network/trust metadata.
+    // These device-wide files stay in place across account switches.
     private let excludedItems: Set<String> = [
-        // Group 1 — Claude Code CLI state
+        // Claude Code CLI state
         "claude-code",
         "claude-code-sessions",
         "claude-code-vm",
         "claude-cli-nodejs",
 
-        // Group 2 — huge, not session
+        // huge, not session
         "vm_bundles",
         "Cache",
         "Code Cache",
         "local-agent-mode-sessions",
 
-        // Group 3 — ephemeral caches
+        // ephemeral caches
         "GPUCache",
         "DawnWebGPUCache",
         "DawnGraphiteCache",
@@ -161,20 +139,12 @@ final class ProfileManager: @unchecked Sendable {
         "Crashpad",
         "sentry",
 
-        // Group 4 — shared Desktop config
+        // shared Desktop config
         "claude_desktop_config.json"
     ]
 
-    convenience init(cleanStaging: Bool = true) {
-        self.init(home: FileManager.default.homeDirectoryForCurrentUser, cleanStaging: cleanStaging)
-    }
-
-    /// Designated init with an injectable home root — production passes the
-    /// real home; tests pass a temp directory so a round-trip never touches
-    /// the user's real Claude/Swivel data. All paths derive from `home`
-    /// exactly as the default does.
     init(
-        home: URL,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
         cleanStaging: Bool = true,
         keychainReader: @escaping @Sendable () throws -> String = { try KeychainHelper.readSafeStorageKey() },
         claudeApp: ClaudeAppHooks = .live
@@ -292,7 +262,7 @@ final class ProfileManager: @unchecked Sendable {
     }
 
     // Swivel Sync: sync settings, stored in state.json.
-    func syncBool(_ key: String, default def: Bool) -> Bool {
+    private func syncBool(_ key: String, default def: Bool) -> Bool {
         readState()[key] as? Bool ?? def
     }
     var syncOnSwitch: Bool { syncBool("syncOnSwitch", default: true) }
@@ -359,7 +329,8 @@ final class ProfileManager: @unchecked Sendable {
 
     /// Record a successful switch. Usage only looks back 7 days, so older
     /// periods go, except the one still running at the cutoff.
-    private func appendGatewayHistory(_ gateway: String?, at now: Date = Date()) throws {
+    private func appendGatewayHistory(_ gateway: String?) throws {
+        let now = Date()
         var history = gatewayHistory() + [GatewayPeriod(at: now, gateway: gateway)]
         let cutoff = now.addingTimeInterval(-8 * 86400)
         if let last = history.lastIndex(where: { $0.at < cutoff }) { history.removeFirst(last) }
@@ -369,10 +340,7 @@ final class ProfileManager: @unchecked Sendable {
     }
 
     func localLogins() -> [LocalLoginSelection] {
-        guard let object = readState()["localLogins"] as? [[String: String]],
-              let data = try? JSONSerialization.data(withJSONObject: object),
-              let selections = try? JSONDecoder().decode([LocalLoginSelection].self, from: data) else { return [] }
-        return selections
+        Self.sources([LocalLoginSelection].self, from: readState()["localLogins"] as? [[String: String]]) ?? []
     }
 
     func saveLocalLogins(_ selections: [LocalLoginSelection]) throws {
@@ -405,8 +373,7 @@ final class ProfileManager: @unchecked Sendable {
             progress("正在退出 Claude…")
             guard claudeApp.quitAndWait(10) else { throw ProfileError.claudeDidNotQuit }
             progress("正在同步对话列表…")
-            let result = SyncEngine.run(manager: self)
-            return result
+            return SyncEngine.run(manager: self)
         }
     }
 
@@ -542,7 +509,7 @@ final class ProfileManager: @unchecked Sendable {
     }
 
     /// Rename an account. Moves the on-disk profile directory and updates
-    /// all references in state (active/previous pointers, colors, ordering,
+    /// all references in state (active/incomplete switch targets, colors, ordering,
     /// usage/sync flags, and sync directory overrides) under `mutationGate`.
     /// Backups travel with the profile automatically since they live inside
     /// its directory.
@@ -566,11 +533,8 @@ final class ProfileManager: @unchecked Sendable {
 
             do {
                 try updateState { state in
-                    if let active = state["activeProfile"] as? String, active == actualOldName {
-                        state["activeProfile"] = trimmed
-                    }
-                    if let inc = state["incompleteSwitch"] as? String, inc == actualOldName {
-                        state["incompleteSwitch"] = trimmed
+                    for key in ["activeProfile", "incompleteSwitch"] where state[key] as? String == actualOldName {
+                        state[key] = trimmed
                     }
                     if var colors = state["colors"] as? [String: String],
                        let hex = colors.removeValue(forKey: actualOldName) {
@@ -578,15 +542,8 @@ final class ProfileManager: @unchecked Sendable {
                         state["colors"] = colors
                     }
                     for key in ["usageDisabled", "order", "syncDisabled"] {
-                        if var list = state[key] as? [String] {
-                            var changed = false
-                            for i in list.indices where list[i] == actualOldName {
-                                list[i] = trimmed
-                                changed = true
-                            }
-                            if changed {
-                                state[key] = list
-                            }
+                        if let list = state[key] as? [String] {
+                            state[key] = list.map { $0 == actualOldName ? trimmed : $0 }
                         }
                     }
                     if var overrides = state["syncDirOverrides"] as? [String: String],
@@ -652,38 +609,24 @@ final class ProfileManager: @unchecked Sendable {
             // saves it back into any account.
             let incomplete = incompleteSwitchTarget()
             let resolvedTarget = existingProfileName(matching: name)
-            if let incomplete = incomplete {
-                guard let resolvedTarget = resolvedTarget, resolvedTarget == incomplete else {
-                    throw ProfileError.incompleteSwitch(incomplete)
-                }
+            if let incomplete, resolvedTarget != incomplete {
+                throw ProfileError.incompleteSwitch(incomplete)
             }
-            let retryingIncomplete = incomplete != nil
             let gatewayActive = activeGateway() != nil
             guard let targetName = resolvedTarget else {
                 throw ProfileError.profileNotFound(name)
             }
             let target = profilesDir.appendingPathComponent(targetName)
 
-            progress("正在退出 Claude…")
-            try withClaudeQuit {
+            try withClaudeQuit(progress) {
                 // Check after Claude quits, including any config.json flushed at shutdown.
-                if !retryingIncomplete, let current = activeProfile() {
+                if incomplete == nil, let current = activeProfile() {
                     try verifyLiveAccountMatches(profileName: current)
                 }
 
-                // Verify the target's saved keychain key matches the current Claude
-                // install BEFORE touching the live folder. If they diverge (e.g. the
-                // user reinstalled Claude), the restored cookies wouldn't decrypt —
-                // surface that now, while the live session is still intact, rather
-                // than after we've wiped it.
-                //
-                // NOTE: we deliberately do NOT rewrite the keychain key on switch.
-                // Electron's safeStorage key is a device-local secret generated once
-                // per install and never rotated, so both profiles' saved keys already
-                // match the current value. More importantly, ANY `security` CLI write
-                // (`-U`, `-A`, or delete+add) strips the app's `teamid:` entry from
-                // the item's partition list (rebuilt from the caller's code signature
-                // on every write), so the next Claude launch would prompt.
+                // A different key would make restored cookies unreadable.
+                // Never rewrite the key here: any `security` write strips Claude's
+                // `teamid:` partition entry, so the next Claude launch would prompt.
                 try verifyKeychainKeyMatches(profile: target)
 
                 try runSwitchSync(progress)
@@ -695,10 +638,10 @@ final class ProfileManager: @unchecked Sendable {
                     try DesktopGatewayConfig.restoreOfficial(support: support)
                     try updateState { $0.removeValue(forKey: "activeGateway") }
                     try appendGatewayHistory(nil)
-                    if !retryingIncomplete && activeProfile() == targetName { return }
+                    if incomplete == nil && activeProfile() == targetName { return }
                 }
 
-                if !retryingIncomplete, !gatewayActive, let current = activeProfile(), current != targetName {
+                if incomplete == nil, !gatewayActive, let current = activeProfile(), current != targetName {
                     try saveOutgoing(current, progress: progress)
                 }
 
@@ -708,9 +651,6 @@ final class ProfileManager: @unchecked Sendable {
                 }
                 try setActiveProfile(targetName)
             }
-
-            progress("正在打开 Claude…")
-            claudeApp.launch()
         }
     }
 
@@ -721,8 +661,7 @@ final class ProfileManager: @unchecked Sendable {
         try locked {
             if let incomplete = incompleteSwitchTarget() { throw ProfileError.incompleteSwitch(incomplete) }
             let outgoing = activeGateway() == nil ? activeProfile() : nil
-            progress("正在退出 Claude…")
-            try withClaudeQuit {
+            try withClaudeQuit(progress) {
                 if let outgoing { try verifyLiveAccountMatches(profileName: outgoing) }
                 try runSwitchSync(progress)
                 if let outgoing { try saveOutgoing(outgoing, progress: progress) }
@@ -731,8 +670,6 @@ final class ProfileManager: @unchecked Sendable {
                 try updateState { $0["activeGateway"] = gateway.id }
                 try appendGatewayHistory(gateway.id)
             }
-            progress("正在打开 Claude…")
-            claudeApp.launch()
         }
     }
 
@@ -769,16 +706,21 @@ final class ProfileManager: @unchecked Sendable {
         pruneBackups(in: currentProfile)
     }
 
-    /// Quit Claude, then run `body`, which works on the live Claude directory.
-    /// If any step fails — a failed list sync included — Claude is left
-    /// closed and the error is reported as is; the user decides what to do
-    /// next. The caller reopens Claude itself after a success.
-    private func withClaudeQuit(_ body: () throws -> Void) throws {
+    /// Launch only after a successful switch. Failed switches leave Claude closed.
+    private func withClaudeQuit(_ progress: (String) -> Void, _ body: () throws -> Void) throws {
+        progress("正在退出 Claude…")
         guard claudeApp.quitAndWait(10) else { throw ProfileError.claudeDidNotQuit }
         try body()
+        progress("正在打开 Claude…")
+        claudeApp.launch()
     }
 
     // MARK: - Snapshot / restore (atomic via staging + rename)
+
+    private func sessionEntries(in directory: URL) throws -> [URL] {
+        try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            .filter { !excludedItems.contains($0.lastPathComponent) }
+    }
 
     /// Stage the snapshot, preferences and optional key before rotating the old
     /// snapshot into the backup ring. If promotion fails, move that backup back.
@@ -810,7 +752,6 @@ final class ProfileManager: @unchecked Sendable {
             }
         }
 
-        try fm.createDirectory(at: profileDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
 
         // Stage the keychain key first when requested, so a keychain failure
@@ -824,10 +765,7 @@ final class ProfileManager: @unchecked Sendable {
                 throw ProfileError.keychainReadFailed(error.localizedDescription)
             }
             let keyURL = staging.appendingPathComponent("safe_storage.key")
-            guard let keyData = key.data(using: .utf8) else {
-                throw ProfileError.ioFailure("encoding safe_storage.key failed")
-            }
-            try keyData.write(to: keyURL, options: .atomic)
+            try Data(key.utf8).write(to: keyURL, options: .atomic)
             do {
                 try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
             } catch {
@@ -843,14 +781,8 @@ final class ProfileManager: @unchecked Sendable {
 
         // Copy live Claude entries into the staging dir, skipping excluded
         // items (Claude Code CLI state doesn't belong in account swaps).
-        let entries = try fm.contentsOfDirectory(
-            at: claudeDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        )
-        for entry in entries {
+        for entry in try sessionEntries(in: claudeDir) {
             let name = entry.lastPathComponent
-            if excludedItems.contains(name) { continue }
             let dest = stagedClaude.appendingPathComponent(name)
             do {
                 try fm.copyItem(at: entry, to: dest)
@@ -911,12 +843,10 @@ final class ProfileManager: @unchecked Sendable {
     }
 
     /// Restore a profile's saved session over the live Claude install.
-    /// Verifies the profile's manifest before touching the live folder —
-    /// if a snapshot is corrupt or partial (e.g. from a pre-manifest save
-    /// that crashed mid-copy), we refuse to propagate the damage.
+    /// If a manifest is present, verify it before touching the live folder.
     private func restoreClaudeFolder(
         from profileDir: URL,
-        onBeforeCommitLiveChanges: () throws -> Void = {}
+        onBeforeCommitLiveChanges: () throws -> Void
     ) throws {
         let snapshotDir = profileDir.appendingPathComponent("Claude")
         guard fm.fileExists(atPath: snapshotDir.path) else {
@@ -930,31 +860,14 @@ final class ProfileManager: @unchecked Sendable {
             plistAt: plistSnapshotExists ? plistSnapshot : nil
         )
 
-        // ── Phase 1: stage, WITHOUT touching the live install ───────────
-        // Copy the snapshot's entries into a staging dir first. The copy is
-        // the slow, failure-prone step (disk-full, I/O error, a bad entry);
-        // doing it before any destruction means a failure here leaves the
-        // live Claude session completely intact. (The previous wipe-then-copy
-        // could leave it half-destroyed if a copy failed mid-restore.)
-        // Staging lives under our rootDir — same volume as claudeDir, so the
-        // promotion below is a rename, not a copy — and is swept on init if a
-        // crash orphans it.
+        // Stage on the same volume before changing the live session.
         let staging = rootDir.appendingPathComponent(".restore-staging-\(UUID().uuidString)")
-        defer {
-            if fm.fileExists(atPath: staging.path) {
-                try? fm.removeItem(at: staging)
-            }
-        }
+        defer { try? fm.removeItem(at: staging) }
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
 
         var stagedNames: Set<String> = []
-        let snapEntries = try fm.contentsOfDirectory(at: snapshotDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-        for entry in snapEntries {
-            // The manifest is our own bookkeeping, never propagated into
-            // Claude's live directory. Older snapshots may still hold
-            // now-excluded items: leave the live copies alone.
+        for entry in try sessionEntries(in: snapshotDir) {
             let name = entry.lastPathComponent
-            if name == Self.manifestFileName || excludedItems.contains(name) { continue }
             do {
                 try fm.copyItem(at: entry, to: staging.appendingPathComponent(name))
             } catch {
@@ -963,7 +876,6 @@ final class ProfileManager: @unchecked Sendable {
             stagedNames.insert(name)
         }
 
-        // ── Phase 2: commit, via fast same-volume renames ───────────────
         // Mark the switch incomplete BEFORE mutating `claudeDir`, so an error
         // or crash mid-restore (or during the final state update) never leaves
         // `activeProfile` pointing at the outgoing account while the live
@@ -977,11 +889,7 @@ final class ProfileManager: @unchecked Sendable {
             try atomicPromote(staged: staging.appendingPathComponent(name),
                               to: claudeDir.appendingPathComponent(name))
         }
-        let liveEntries = try fm.contentsOfDirectory(at: claudeDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
-        for entry in liveEntries {
-            let name = entry.lastPathComponent
-            if excludedItems.contains(name) || name == Self.manifestFileName { continue }
-            if stagedNames.contains(name) { continue }
+        for entry in try sessionEntries(in: claudeDir) where !stagedNames.contains(entry.lastPathComponent) {
             try fm.removeItem(at: entry)
         }
 
@@ -1099,14 +1007,7 @@ final class ProfileManager: @unchecked Sendable {
             // file-level snapshot is what actually matters.
             return
         }
-        let currentKey: String
-        do {
-            currentKey = try keychainReader()
-        } catch {
-            // If we can't read the current key, don't block — the switch can
-            // still succeed if the key matches what's on disk.
-            return
-        }
+        guard let currentKey = try? keychainReader() else { return }
         if savedKey != currentKey {
             throw ProfileError.keychainReadFailed(
                 "这个账号保存的加密密钥和当前装的 Claude 不一致，登录信息解不开。" +
@@ -1116,36 +1017,11 @@ final class ProfileManager: @unchecked Sendable {
     }
 
     // MARK: - Manifest / integrity
-    //
-    // Earlier versions hashed every file with SHA-256 as a corruption
-    // check. That turned a fast switch into a ~1-2 second one on large
-    // Claude installs, and the coverage it added was almost entirely
-    // redundant: atomic promotion via `renamex_np` guarantees the
-    // snapshot is either fully there or fully not, and every storage
-    // layer underneath us (APFS checksums, LevelDB CRC32, SQLite
-    // integrity) catches content corruption at the FS/DB level.
-    //
-    // So the manifest is now just a completion marker + directory
-    // listing. Its presence means "Swivel finished staging this
-    // snapshot"; its entries let `verifyManifest` catch the narrow
-    // case of top-level items disappearing between save and restore
-    // (e.g. user manually deleted something inside the profile dir).
 
-    /// Build a minimal manifest describing what was staged. No content
-    /// hashing — see module comment above.
     private func buildManifest(forSnapshotAt snapshotDir: URL, plistAt plistStaged: URL?) throws -> [String: Any] {
-        var entries: [String] = []
-
-        let children = try fm.contentsOfDirectory(
-            at: snapshotDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        )
-        for child in children {
-            let name = child.lastPathComponent
-            if name == Self.manifestFileName { continue }
-            entries.append("Claude/\(name)")
-        }
+        var entries = try fm.contentsOfDirectory(
+            at: snapshotDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        ).map { "Claude/\($0.lastPathComponent)" }
 
         if plistStaged != nil {
             entries.append("preferences.plist")
@@ -1223,8 +1099,7 @@ final class ProfileManager: @unchecked Sendable {
     func listBackups(for profile: String) -> [BackupInfo] {
         guard let resolved = existingProfileName(matching: profile) else { return [] }
         let profileDir = profilesDir.appendingPathComponent(resolved)
-        guard fm.fileExists(atPath: profileDir.path),
-              let entries = try? fm.contentsOfDirectory(at: profileDir, includingPropertiesForKeys: nil)
+        guard let entries = try? fm.contentsOfDirectory(at: profileDir, includingPropertiesForKeys: nil)
         else { return [] }
 
         return entries.compactMap { url -> (BackupInfo, Int)? in
@@ -1250,7 +1125,6 @@ final class ProfileManager: @unchecked Sendable {
 
     /// If `profileDir/Claude` exists, rename it to a timestamped backup
     /// directory and return its URL; returns `nil` if there's nothing to back up.
-    @discardableResult
     private func rotateBackupIfPresent(in profileDir: URL) throws -> URL? {
         let current = profileDir.appendingPathComponent("Claude")
         guard fm.fileExists(atPath: current.path) else { return nil }
@@ -1282,10 +1156,7 @@ final class ProfileManager: @unchecked Sendable {
 
     /// Keep the newest `backupRingSize` backups; delete older ones.
     private func pruneBackups(in profileDir: URL) {
-        let profile = profileDir.lastPathComponent
-        let backups = listBackups(for: profile)   // newest first
-        guard backups.count > backupRingSize else { return }
-        for b in backups.suffix(from: backupRingSize) {
+        for b in listBackups(for: profileDir.lastPathComponent).dropFirst(backupRingSize) {
             let path = profileDir.appendingPathComponent(b.directoryName)
             do {
                 try fm.removeItem(at: path)

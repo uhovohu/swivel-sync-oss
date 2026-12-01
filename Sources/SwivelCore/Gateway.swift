@@ -40,9 +40,6 @@ enum DesktopGatewayConfig {
     static let swivelConfigID = "5a1c3e2b-7f4d-4c8e-9b61-2d0f8a7e5c13"
     static let entryName = "Swivel"
 
-    static func desktopConfigs(_ support: URL) -> [URL] {
-        ["Claude", "Claude-3p"].map { support.appendingPathComponent("\($0)/claude_desktop_config.json") }
-    }
     static func library(_ support: URL) -> URL {
         support.appendingPathComponent("Claude-3p/configLibrary")
     }
@@ -117,7 +114,8 @@ enum DesktopGatewayConfig {
     }
 
     private static func setDeploymentMode(_ mode: String, support: URL) throws {
-        for url in desktopConfigs(support) {
+        for folder in ["Claude", "Claude-3p"] {
+            let url = support.appendingPathComponent("\(folder)/claude_desktop_config.json")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try updateJSON(url) { $0["deploymentMode"] = mode }
         }

@@ -15,14 +15,10 @@ private final class AgyAccountAdder: ObservableObject {
     private var url: URL?
     private var process: Process?
     private var input: FileHandle?
-    private var stdout: FileHandle?
-    private var pending = ""
 
-    func start(onSignedIn: @escaping (String) -> Void) {
+    func start(name: String, onSignedIn: @escaping () -> Void) {
         cancel()
-        pending = ""
         url = nil
-        let name = name.trimmingCharacters(in: .whitespaces).lowercased()
         guard let script = Bundle.main.resourceURL?.appendingPathComponent("bin/agy-account") else { return }
         let process = Process()
         process.executableURL = script
@@ -31,55 +27,34 @@ private final class AgyAccountAdder: ObservableObject {
         process.standardInput = stdin
         process.standardOutput = stdoutPipe
         process.standardError = stdoutPipe
-        let stdoutHandle = stdoutPipe.fileHandleForReading
-        stdoutHandle.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            guard !data.isEmpty else {
-                handle.readabilityHandler = nil
-                return
-            }
-            let text = String(decoding: data, as: UTF8.self)
-            Task { @MainActor in self?.receive(text, name: name, onSignedIn: onSignedIn) }
-        }
-        process.terminationHandler = { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.process === process else { return }
-                if !self.pending.isEmpty {
-                    let line = self.pending
-                    self.pending = ""
-                    self.receive(line + "\n", name: name, onSignedIn: onSignedIn)
-                }
-                if self.phase == .starting || self.phase == .waiting { self.phase = .failed("登录没有完成") }
-                self.input = nil
-                self.stdout?.readabilityHandler = nil
-                self.stdout = nil
-                self.process = nil
-            }
-        }
         do { try process.run() } catch { phase = .failed(error.localizedDescription); return }
         self.process = process
-        self.stdout = stdoutHandle
         input = stdin.fileHandleForWriting
         code = ""
         phase = .starting
-    }
 
-    private func receive(_ text: String, name: String, onSignedIn: (String) -> Void) {
-        pending += text
-        while let end = pending.firstIndex(of: "\n") {
-            let line = String(pending[..<end])
-            pending = String(pending[pending.index(after: end)...])
-            if line.hasPrefix("URL ") {
-                url = URL(string: String(line.dropFirst(4)))
-                phase = .waiting
-            } else if line.hasPrefix("OK ") {
-                process = nil
-                phase = .idle
-                self.name = ""
-                onSignedIn(name)
-            } else if line.hasPrefix("FAIL ") || line.hasPrefix("agy-account: ") {
-                phase = .failed(line.components(separatedBy: " ").dropFirst().joined(separator: " "))
-            }
+        // Handle the final protocol line before treating EOF as an incomplete login.
+        Task {
+            do {
+                for try await line in stdoutPipe.fileHandleForReading.bytes.lines {
+                    guard self.process === process else { return }
+                    if line.hasPrefix("URL ") {
+                        url = URL(string: String(line.dropFirst(4)))
+                        phase = .waiting
+                    } else if line.hasPrefix("OK ") {
+                        phase = .idle
+                        self.name = ""
+                        onSignedIn()
+                        break
+                    } else if line.hasPrefix("FAIL ") || line.hasPrefix("agy-account: ") {
+                        phase = .failed(String(line.drop(while: { $0 != " " }).dropFirst()))
+                    }
+                }
+            } catch { /* A closed pipe follows the same incomplete-login path as EOF. */ }
+            guard self.process === process else { return }
+            if phase == .starting || phase == .waiting { phase = .failed("登录没有完成") }
+            input = nil
+            self.process = nil
         }
     }
 
@@ -93,11 +68,9 @@ private final class AgyAccountAdder: ObservableObject {
     func reopenBrowser() { if let url { NSWorkspace.shared.open(url) } }
 
     func cancel() {
-        process?.terminate()
+        if let process, process.isRunning { process.terminate() }
         process = nil
         input = nil
-        stdout?.readabilityHandler = nil
-        stdout = nil
         phase = .idle
     }
 }
@@ -168,7 +141,7 @@ private struct LocalSettingsView: View {
                     .frame(width: 180)
                     .onSubmit(startAdding)
                 Button("登录…", action: startAdding)
-                    .disabled(!Self.validName(adder.name))
+                    .disabled(validName == nil)
                 Spacer()
             }
             if case .failed(let reason) = adder.phase {
@@ -200,22 +173,21 @@ private struct LocalSettingsView: View {
         }
     }
 
-    private static func validName(_ name: String) -> Bool {
-        let name = name.trimmingCharacters(in: .whitespaces).lowercased()
-        return name.range(of: "^[a-z0-9][a-z0-9_-]*$", options: .regularExpression) != nil
-            && name != "account" && name != "auto"
-            && !LocalLogin.registry.contains { $0.id == "agy:\(name)" }
+    private var validName: String? {
+        let name = adder.name.trimmingCharacters(in: .whitespaces).lowercased()
+        guard name.range(of: "^[a-z0-9][a-z0-9_-]*$", options: .regularExpression) != nil,
+              name != "account", name != "auto",
+              !LocalLogin.registry.contains(where: { $0.id == "agy:\(name)" }) else { return nil }
+        return name
     }
 
     private func startAdding() {
-        guard Self.validName(adder.name) else { return }
+        guard let name = validName else { return }
         error = nil
-        adder.start { name in
+        adder.start(name: name) {
             store.discover()
             guard let login = LocalLogin.registry.first(where: { $0.id == "agy:\(name)" }) else { return }
-            Task {
-                do { try await store.enable(login) } catch { self.error = error.localizedDescription }
-            }
+            setEnabled(true, login: login)
         }
     }
 

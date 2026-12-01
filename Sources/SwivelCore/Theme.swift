@@ -26,11 +26,6 @@ struct ColorPreset {
 
 /// Palette, swatches and status colors for the popover.
 enum MenuStyle {
-    /// Profile color palette. "Identity" colors — sophisticated and
-    /// curated, ~60% saturation. Deliberately muted so the bright
-    /// status rays drawn on top have clear visual hierarchy. Each hue
-    /// is well-separated from its neighbors on the color wheel, so 10
-    /// profiles remain distinguishable at 22-point menu bar size.
     static let colorPresets: [ColorPreset] = [
         ColorPreset(name: "红",     hex: "#BE3A3A"),   // warm brick red
         ColorPreset(name: "橙",  hex: "#D97757"),   // Claude brand coral
@@ -44,11 +39,6 @@ enum MenuStyle {
         ColorPreset(name: "灰",   hex: "#5F6773")    // cool neutral gray
     ]
 
-    /// Small 12×12 rounded colored square for use as a menu item leading
-    /// icon. Outline uses the dynamic `separatorColor` so the edge
-    /// reads correctly in both light and dark menu appearances — a
-    /// fixed black outline (the previous behaviour) disappeared in
-    /// dark mode.
     static func colorSwatch(hex: String) -> NSImage? {
         guard let color = NSColor(hexString: hex) else { return nil }
         let size = NSSize(width: 12, height: 12)
@@ -70,13 +60,12 @@ enum MenuStyle {
     /// Status colors for the popover banner and footer dot.
     /// Unknown/loading maps to gray inside the translucent surface.
     static func statusColor(for level: ClaudeStatusLevel?) -> Color {
-        guard let level = level, level != .unknown else { return Color(.systemGray) }
+        guard let level else { return Color(.systemGray) }
         let hex: String
         switch level {
         case .none:        hex = "#22C55E"   // emerald — operational
         case .minor:       hex = "#F59E0B"   // amber — warning
-        case .major:       hex = "#EF4444"   // red — alert
-        case .critical:    hex = "#EF4444"   // red — same visual weight
+        case .major, .critical: hex = "#EF4444"
         case .maintenance: hex = "#3B82F6"   // cobalt — info
         case .unknown:     return Color(.systemGray)
         }
@@ -93,31 +82,13 @@ extension Color {
     }
 }
 
-/// Legibility backing for SwiftUI content placed over a behind-window
-/// `NSVisualEffectView` (the popover uses one).
-///
-/// The macOS semantic label colors (`.secondary` / `.tertiary` /
-/// `.quaternary`), which the rows lean on heavily, are calibrated to read
-/// against an opaque window background. Over translucent glass there is no
-/// such background, so on a bright wallpaper the wallpaper blurs straight
-/// through and the muted text washes out — pronounced in light mode (dark
-/// glass already darkens bright content enough to keep its text readable).
-/// This lays the assumed backing back in: `windowBackgroundColor` is a
-/// dynamic color (light in light mode, dark in dark mode), at a partial
-/// opacity so the blur still reads through. Heavier in light mode where the
-/// problem is; a light touch in dark mode where the glass was already fine.
-///
-/// Tuning knob: raise the opacities for more contrast / less glass, lower
-/// them for more glass / less contrast.
+/// Muted text needs a stronger backing over bright wallpaper in light mode.
 private struct GlassLegibilityScrim: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        content.background(
-            RoundedRectangle(cornerRadius: 0, style: .continuous)
-                .fill(Color(nsColor: .windowBackgroundColor)
-                    .opacity(colorScheme == .dark ? 0.3 : 0.6))
-        )
+        content.background(Color(nsColor: .windowBackgroundColor)
+            .opacity(colorScheme == .dark ? 0.3 : 0.6))
     }
 }
 

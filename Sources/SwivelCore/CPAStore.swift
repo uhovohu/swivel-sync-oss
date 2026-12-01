@@ -67,8 +67,7 @@ final class CPAStore: ObservableObject {
     private var authFiles: [String: [String: CPAAuthFile]] = [:]
     /// CPAs whose account list is being fetched.
     @Published private var listing: Set<String> = []
-    private var tasks: [UUID: Task<Void, Never>] = [:]
-    private var taskSources: [UUID: String] = [:]
+    private var tasks: [UUID: (source: String, task: Task<Void, Never>)] = [:]
     private var sweeps = QuotaSweepTracker()
 
     init(manager: ProfileManager, secrets: any CPAStoreSecrets = SecretStore(),
@@ -84,7 +83,7 @@ final class CPAStore: ObservableObject {
     }
 
     deinit {
-        tasks.values.forEach { $0.cancel() }
+        tasks.values.forEach { $0.task.cancel() }
     }
 
     // MARK: - What the page shows (read from the records)
@@ -103,7 +102,7 @@ final class CPAStore: ObservableObject {
 
     private func accountResult(_ id: String, kind: CPAAccountSourceKind) -> CPAResult? {
         guard let list = records.file[kind, id], list.accounts != nil || list.error != nil else { return nil }
-        let prefix = kind == .quick ? QuotaRecordStore.quickKey(id) + "/" : QuotaRecordStore.cpaPrefix(id)
+        let prefix = kind.prefix(id)
         let accounts = list.orderedAccounts.map { entry in
             records.account(prefix + entry.id,
                             id: entry.id, kind: entry.kind, label: entry.email)
@@ -123,7 +122,8 @@ final class CPAStore: ObservableObject {
             guard let record = records.record(QuotaRecordStore.apiKey(source.id)),
                   record.fetchedAt != nil || record.error != nil else { continue }
             results[source.id] = APIBalance(balance: record.balance, allowance: record.allowance,
-                                            expiresAt: record.expiresAt, error: record.error,
+                                            expiresAt: record.expiresAt, permanentBalance: record.permanentBalance,
+                                            error: record.error,
                                             cpaCost: record.cpaCost ?? record.cpaTodayCost,
                                             subscriptionWindows: record.subscriptionWindows ?? [],
                                             cooldowns: record.cooldowns ?? [])
@@ -191,7 +191,7 @@ final class CPAStore: ObservableObject {
 
     private func resetCredentialState(id: String) {
         if sources.contains(where: { $0.id == id }) {
-            stopQueries(cpaIDs: [id], apiIDs: [])
+            stopQueries(cpaIDs: [id])
             authFiles[id] = nil
             let prefix = QuotaRecordStore.cpaPrefix(id)
             records.mutate { file in
@@ -205,14 +205,14 @@ final class CPAStore: ObservableObject {
             }
         }
         if apiSources.contains(where: { $0.id == id }) {
-            stopQueries(cpaIDs: [], apiIDs: [id])
+            stopQueries(apiIDs: [id])
             records.update(QuotaRecordStore.apiKey(id)) {
                 $0.attemptedAt = nil
                 $0.error = nil
             }
         }
         if quickSources.contains(where: { $0.id == id }) {
-            stopQueries(cpaIDs: [], apiIDs: [], quickIDs: [id])
+            stopQueries(quickIDs: [id])
             records.mutate { file in
                 file.quickLists?[id]?.attemptedAt = nil
                 file.quickLists?[id]?.error = nil
@@ -309,7 +309,7 @@ final class CPAStore: ObservableObject {
         let list = records.file[.quick, source.id]
         guard !querying.contains(key),
               list?.hasOnlyDisabledAccounts != true,
-              list?.attemptedAt.map({ Date().timeIntervalSince($0) >= QuotaRecordStore.minimumInterval }) ?? true else { return false }
+              QuotaRecordStore.isDue(since: list?.attemptedAt) else { return false }
         let secret: String
         do { secret = try secrets.secret(for: source.id) }
         catch {
@@ -326,17 +326,13 @@ final class CPAStore: ObservableObject {
                 guard isCurrent(token) else { return }
                 records.mutate { file in
                     let prefix = key + "/"
-                    let keep = Set(result.accounts.map { prefix + $0.id })
-                    file.records = file.records.filter { !$0.key.hasPrefix(prefix) || keep.contains($0.key) }
-                    var list = file[.quick, source.id] ?? CPAAccountList()
-                    list.error = nil
-                    list.acceptAccounts(result.accounts.map { .init(id: $0.id, kind: $0.kind, email: $0.email) })
+                    let entries = result.accounts.map { CPAAccountList.Entry(id: $0.id, kind: $0.kind, email: $0.email) }
+                    let list = file.acceptAccounts(entries, kind: .quick, id: source.id)
                     for account in result.accounts where list.isUsageEnabled(account.id) {
                         file.records[prefix + account.id] = QuotaRecord(
                             fetchedAt: account.fetchedAt, error: account.error, plan: account.plan,
                             groups: account.groups, cooldowns: account.cooldowns)
                     }
-                    file[.quick, source.id] = list
                 }
             } catch {
                 guard isCurrent(token) else { return }
@@ -361,7 +357,7 @@ final class CPAStore: ObservableObject {
         guard !listing.contains(source.id) else { return false }
         let now = Date()
         let list = records.file.cpaLists[source.id]
-        guard !isCPAInCooldown(source.id, now: now) else { return false }
+        guard QuotaRecordStore.isDue(since: list?.failedAt, now: now) else { return false }
         let key = { QuotaRecordStore.cpaKey(source.id, $0) }
         let targets = only.map { [$0] } ?? (list?.accounts ?? []).map(\.id)
         let due = targets.filter {
@@ -370,11 +366,9 @@ final class CPAStore: ObservableObject {
         }
         let known = authFiles[source.id] ?? [:]
 
-        let listAge = list?.attemptedAt.map { now.timeIntervalSince($0) }
-        var needList = due.contains { known[$0] == nil }
-        if only == nil, (listAge ?? .infinity) >= QuotaRecordStore.minimumInterval { needList = true }
-        let runnable = needList ? due : due.filter { known[$0] != nil }
-        guard needList || !runnable.isEmpty else { return false }
+        let needList = due.contains { known[$0] == nil }
+            || (only == nil && QuotaRecordStore.isDue(since: list?.attemptedAt, now: now))
+        guard needList || !due.isEmpty else { return false }
 
         let secret: String
         do { secret = try secrets.secret(for: source.id) }
@@ -383,20 +377,21 @@ final class CPAStore: ObservableObject {
             return false
         }
 
-        querying.formUnion(runnable.map(key))
+        querying.formUnion(due.map(key))
         if needList { listing.insert(source.id) }
 
         start(.cpa, sourceKey: "cpa/" + source.id) { [self, client] token in
             var files = known
-            var queue = runnable
+            var queue = due
             if needList {
                 do {
                     records.mutate { $0.cpaLists[source.id, default: CPAAccountList()].attemptedAt = Date() }
                     let listed = try await client.authFiles(source: source, secret: secret)
                     guard isCurrent(token) else { return }
                     listing.remove(source.id)
-                    acceptList(listed, for: source)
                     files = Dictionary(listed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    authFiles[source.id] = files
+                    acceptList(listed, for: source)
                     // Accounts that are gone can't be queried; on a whole-CPA
                     // refresh, accounts that just appeared are due as well.
                     querying.subtract(queue.filter { files[$0] == nil }.map(key))
@@ -404,7 +399,7 @@ final class CPAStore: ObservableObject {
                     if only == nil {
                         let added = listed.map(\.id).filter {
                             isUsageEnabled(sourceID: source.id, accountID: $0) &&
-                                !queue.contains($0) && !querying.contains(key($0)) && records.isDue(key($0))
+                                !querying.contains(key($0)) && records.isDue(key($0))
                         }
                         querying.formUnion(added.map(key))
                         queue += added
@@ -431,7 +426,7 @@ final class CPAStore: ObservableObject {
                 var width = needList ? 4 : 1
                 var cpaError: String?
                 @MainActor func fill() {
-                    while isCurrent(token), !Task.isCancelled, running < width, next < queue.count {
+                    while isCurrent(token), running < width, next < queue.count {
                         let id = queue[next]
                         next += 1
                         let file = files[id]!
@@ -474,7 +469,6 @@ final class CPAStore: ObservableObject {
                         cpaError = message
                         group.cancelAll()
                         let waiting = queue[next...].map(key)
-                        next = queue.count
                         querying.subtract(waiting)
                         records.mutate { file in
                             for failed in [key(id)] + waiting {
@@ -496,23 +490,11 @@ final class CPAStore: ObservableObject {
         return true
     }
 
-    private func isCPAInCooldown(_ id: String, now: Date = Date()) -> Bool {
-        guard let failedAt = records.file.cpaLists[id]?.failedAt else { return false }
-        return now.timeIntervalSince(failedAt) < QuotaRecordStore.minimumInterval
-    }
-
     /// Stores a fresh account list and forgets accounts that are gone.
     private func acceptList(_ listed: [CPAAuthFile], for source: CPASource) {
-        authFiles[source.id] = Dictionary(listed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let keep = Set(listed.map { QuotaRecordStore.cpaKey(source.id, $0.id) })
-        let prefix = QuotaRecordStore.cpaPrefix(source.id)
         records.mutate { file in
-            var list = file.cpaLists[source.id] ?? CPAAccountList()
-            list.error = nil
-            list.failedAt = nil
-            list.acceptAccounts(listed.map { CPAAccountList.Entry(id: $0.id, kind: $0.kind, email: $0.email) })
-            file.cpaLists[source.id] = list
-            file.records = file.records.filter { !$0.key.hasPrefix(prefix) || keep.contains($0.key) }
+            file.acceptAccounts(listed.map { .init(id: $0.id, kind: $0.kind, email: $0.email) },
+                                kind: .cpa, id: source.id)
             for entry in listed {
                 let key = QuotaRecordStore.cpaKey(source.id, entry.id)
                 file.records[key, default: QuotaRecord()].cooldowns = entry.cooldowns
@@ -530,8 +512,7 @@ final class CPAStore: ObservableObject {
     }
 
     func refreshAPI(id: String) -> Bool {
-        guard let source = apiSources.first(where: { $0.id == id }) else { return false }
-        return refreshAPI(source)
+        apiSources.first { $0.id == id }.map(refreshAPI) ?? false
     }
 
     private func refreshAPI(_ source: APISource) -> Bool {
@@ -562,7 +543,8 @@ final class CPAStore: ObservableObject {
                 record.balance = result.balance
                 record.allowance = result.allowance
                 record.expiresAt = result.expiresAt
-                if source.kind == .gemini { record.cpaCost = result.cpaCost }
+                record.permanentBalance = result.permanentBalance
+                if source.kind.usesEnteredBalance { record.cpaCost = result.cpaCost }
                 else { record.cpaTodayCost = result.cpaCost }
                 if source.kind == .opencode {
                     record.subscriptionWindows = result.subscriptionWindows
@@ -576,29 +558,27 @@ final class CPAStore: ObservableObject {
     private func start(_ kind: QuotaSweep, sourceKey: String,
                        _ body: @escaping @MainActor (UUID) async -> Void) {
         let id = UUID()
-        taskSources[id] = sourceKey
         sweeps.begin(id, kind: kind)
-        tasks[id] = Task { [weak self] in
-            guard let self, self.isCurrent(id), !Task.isCancelled else { return }
+        let task = Task { [weak self] in
+            guard let self, self.isCurrent(id) else { return }
             await body(id)
             guard self.isCurrent(id) else { return }
             self.tasks[id] = nil
-            self.taskSources[id] = nil
             self.sweeps.finish(id)
             self.finishSweepsIfIdle()
         }
+        tasks[id] = (sourceKey, task)
     }
 
-    private func isCurrent(_ token: UUID) -> Bool { taskSources[token] != nil }
+    private func isCurrent(_ token: UUID) -> Bool { tasks[token] != nil }
 
     /// Cancel only the edited sources; other CPA/API answers remain valid.
-    private func stopQueries(cpaIDs: Set<String>, apiIDs: Set<String>, quickIDs: Set<String> = []) {
+    private func stopQueries(cpaIDs: Set<String> = [], apiIDs: Set<String> = [], quickIDs: Set<String> = []) {
         let wholeSourceKeys = Set(apiIDs.map(QuotaRecordStore.apiKey) + quickIDs.map(QuotaRecordStore.quickKey))
         let affected = wholeSourceKeys.union(cpaIDs.map { "cpa/" + $0 })
-        for (id, source) in taskSources where affected.contains(source) {
-            tasks[id]?.cancel()
+        for (id, entry) in tasks where affected.contains(entry.source) {
+            entry.task.cancel()
             tasks[id] = nil
-            taskSources[id] = nil
             sweeps.finish(id)
         }
         querying = querying.filter { key in
@@ -619,28 +599,18 @@ final class CPAStore: ObservableObject {
         source.baseURL = CPAAddress.normalized(source.baseURL)
         guard !source.name.isEmpty else { throw ConfigurationError.nameRequired }
         guard CPAAddress.isValid(source.baseURL) else { throw ConfigurationError.invalidURL }
-        var updated = sources
-        let index = updated.firstIndex(where: { $0.id == source.id })
-        if let index { updated[index] = source }
-        else { updated.append(source) }
-        try saveConfiguration(updated, key: "cpaSources", id: source.id, secret: secret, isExisting: index != nil)
+        try saveConfiguration(source, in: sources, key: "cpaSources", secret: secret)
     }
 
     func save(quick: QuickSource, secret: String?) throws {
-        var updated = quickSources
-        let index = updated.firstIndex(where: { $0.id == quick.id })
-        if let index { updated[index] = quick }
-        else { updated.append(quick) }
-        try saveConfiguration(updated, key: "quickSources", id: quick.id, secret: secret, isExisting: index != nil)
+        try saveConfiguration(quick, in: quickSources, key: "quickSources", secret: secret)
     }
 
     func save(api: APISource, secret: String?, imported: Bool = false, preserveCPABilling: Bool = false) throws {
         var api = api
         api.name = api.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !api.name.isEmpty else { throw ConfigurationError.nameRequired }
-        var updated = apiSources
-        let index = updated.firstIndex(where: { $0.id == api.id })
-        let previous = index.map { updated[$0] }
+        let previous = apiSources.first { $0.id == api.id }
         if !api.kind.supportsCPABilling {
             api.cpaBilling = []
         } else if preserveCPABilling {
@@ -651,14 +621,18 @@ final class CPAStore: ObservableObject {
                   let amount = api.grantAmount, amount.isFinite, amount > 0 else {
                 throw ConfigurationError.invalidGrant
             }
+        } else if api.kind == .exa {
+            api.grantDay = nil
+            guard let amount = api.grantAmount, amount.isFinite, amount > 0 else {
+                throw ConfigurationError.invalidGrant
+            }
         } else {
             api.grantDay = nil
             api.grantAmount = nil
         }
-        if api.kind == .gemini {
+        if api.kind.usesEnteredBalance {
             if imported {
                 api.balance = api.balance ?? previous?.balance
-                api.expiresAt = api.expiresAt ?? previous?.expiresAt
             }
             guard let balance = api.balance, balance.isFinite else { throw ConfigurationError.invalidBalance }
             api.balanceSetAt = (imported ? api.balanceSetAt : nil)
@@ -666,38 +640,40 @@ final class CPAStore: ObservableObject {
         } else {
             api.balance = nil
             api.balanceSetAt = nil
+        }
+        if api.kind.usesEnteredExpiry {
+            if imported { api.expiresAt = api.expiresAt ?? previous?.expiresAt }
+        } else {
             api.expiresAt = nil
         }
-        if let index { updated[index] = api }
-        else { updated.append(api) }
-        if api.kind.requiresSecret {
-            try saveConfiguration(updated, key: "apiSources", id: api.id, secret: secret,
-                                  isExisting: previous?.kind.requiresSecret == true)
-        } else {
-            if previous?.kind.requiresSecret == true {
-                try persist(updated, key: "apiSources", id: api.id, secret: nil)
-            } else {
-                try persistConfiguration(updated, key: "apiSources")
-            }
-            reloadConfiguration()
-        }
+        try saveConfiguration(api, in: apiSources, key: "apiSources", secret: secret,
+                              requiresSecret: api.kind.requiresSecret, hadSecret: previous?.kind.requiresSecret == true)
     }
 
-    /// An omitted secret leaves the existing Keychain entry untouched.
-    private func saveConfiguration<T: Encodable>(_ values: [T], key: String, id: String,
-                                                 secret: String?, isExisting: Bool) throws {
-        if let secret {
+    /// An omitted secret leaves the existing Keychain entry untouched when the source needs it.
+    private func saveConfiguration<T: Identifiable & Encodable>(_ value: T, in sources: [T], key: String,
+                                                                secret: String?, requiresSecret: Bool = true,
+                                                                hadSecret: Bool = true) throws where T.ID == String {
+        let id = value.id
+        var values = sources
+        let index = values.firstIndex { $0.id == id }
+        if let index { values[index] = value }
+        else { values.append(value) }
+        var changedSecret = false
+        if requiresSecret, let secret {
             let secret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !secret.isEmpty else { throw ConfigurationError.secretRequired }
             let previousSecret = (try? secrets.secret(for: id)) ?? ""
             try persist(values, key: key, id: id, secret: secret)
-            reloadConfiguration()
-            if secret != previousSecret { resetCredentialState(id: id) }
+            changedSecret = secret != previousSecret
+        } else if !requiresSecret && hadSecret {
+            try persist(values, key: key, id: id, secret: nil)
         } else {
-            guard isExisting else { throw ConfigurationError.secretRequired }
+            guard !requiresSecret || (index != nil && hadSecret) else { throw ConfigurationError.secretRequired }
             try persistConfiguration(values, key: key)
-            reloadConfiguration()
         }
+        reloadConfiguration()
+        if changedSecret { resetCredentialState(id: id) }
         finishSweepsIfIdle()
     }
 
@@ -719,25 +695,21 @@ final class CPAStore: ObservableObject {
     }
 
     func moveCPA(id: String, offset: Int) throws {
-        var updated = sources
-        guard move(id: id, offset: offset, in: &updated) else { return }
-        try persistConfiguration(updated, key: "cpaSources")
-        reloadConfiguration()
+        try move(id: id, offset: offset, in: sources, key: "cpaSources")
     }
 
     func moveAPI(id: String, offset: Int) throws {
-        var updated = apiSources
-        guard move(id: id, offset: offset, in: &updated) else { return }
-        try persistConfiguration(updated, key: "apiSources")
-        reloadConfiguration()
+        try move(id: id, offset: offset, in: apiSources, key: "apiSources")
     }
 
-    private func move<T: Identifiable>(id: String, offset: Int, in values: inout [T]) -> Bool where T.ID == String {
-        guard let from = values.firstIndex(where: { $0.id == id }),
-              values.indices.contains(from + offset), offset != 0 else { return false }
+    private func move<T: Identifiable & Encodable>(id: String, offset: Int, in sources: [T], key: String) throws where T.ID == String {
+        guard let from = sources.firstIndex(where: { $0.id == id }),
+              sources.indices.contains(from + offset), offset != 0 else { return }
+        var values = sources
         let value = values.remove(at: from)
         values.insert(value, at: from + offset)
-        return true
+        try persistConfiguration(values, key: key)
+        reloadConfiguration()
     }
 
     private func persist<T: Encodable>(_ values: [T], key: String, id: String, secret: String?) throws {

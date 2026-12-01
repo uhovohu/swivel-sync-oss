@@ -1,24 +1,12 @@
 import Foundation
 import notify
 
-/// Swivel Sync: `Swivel --set-key …` stores a CPA, Quick or API key without the
-/// settings window. The key comes in on standard input (a pipe), never as an
-/// argument, so it is not shown, not kept in shell history and not put on the
-/// clipboard; everything that is not secret is given as arguments.
-///
-///     … | Swivel --set-key api <ollama|deepseek|openai|claude|opencode> <名称> [--day N] [--amount X] [--cpa-upstream <上游名>]
-///     Swivel --set-key api gemini <名称> [--balance X] [--expires YYYY-MM-DD] [--cpa-upstream <上游名>]
-///     … | Swivel --set-key cpa <名称> [https://地址]
-///     … | Swivel --set-key quick <名称> <https://查询地址>
-///
-/// An existing entry (same kind and name, or same CPA name) keeps its key when
-/// standard input is empty. Gemini accepts settings directly without a key.
-/// The CLI queues non-secret settings for the main app to save.
+/// Reads the key from stdin and queues non-secret settings for the resident app.
 @MainActor
 enum KeyImport {
     static let reloadNotification = "com.uhovohu.swivel-sync.reload-config"
 
-    enum Target: Codable, Equatable {
+    enum Target: Equatable {
         case api(kind: APIKind, name: String, day: Int?, amount: Double?, cpaUpstream: String? = nil,
                  balance: Double? = nil, expiresAt: Date? = nil)
         case cpa(name: String, url: String?)
@@ -39,9 +27,11 @@ enum KeyImport {
     用法：
       … | Swivel --set-key api <ollama|deepseek|openai|claude|opencode> <名称> [--day 每月发放日] [--amount 每期金额] [--cpa-upstream 上游名]
       Swivel --set-key api gemini <名称> [--balance 美元余额] [--expires YYYY-MM-DD] [--cpa-upstream 上游名]
+      Swivel --set-key api exa <名称> [--balance 永久额度] [--amount 每月赠额]
+      Swivel --set-key api parallel <名称> [--expires YYYY-MM-DD]
       … | Swivel --set-key cpa <名称> [https://地址]
       … | Swivel --set-key quick <名称> <https://查询地址>
-    Gemini 新建时必填 --balance，更新时提供 --balance 会重置计费起点。其他类型新建时须从标准输入提供密钥，更新配置时可用 < /dev/null 保留密钥。
+    Exa 新建时必填 --balance 和 --amount；Gemini 新建时必填 --balance。两者更新时提供 --balance 都会重置计费起点。Parallel 无需余额或密钥。其他类型新建时须从标准输入提供密钥，更新配置时可用 < /dev/null 保留密钥。
     --cpa-upstream 为当前每台 CPA 选择此上游名下的全部凭证。省略时保留已选的 CPA 上游。
     """
 
@@ -49,45 +39,40 @@ enum KeyImport {
     nonisolated static func parse(_ args: [String]) throws -> Target {
         var positional: [String] = []
         var options: [String: String] = [:]
-        var index = 0
-        while index < args.count {
-            let arg = args[index]
-            if ["--day", "--amount", "--cpa-upstream", "--balance", "--expires"].contains(arg) {
-                guard index + 1 < args.count, !args[index + 1].hasPrefix("--") else { throw UsageError(usage) }
-                options[arg] = args[index + 1]
-                index += 2
-            } else if arg.hasPrefix("--") {
-                throw UsageError(usage)
+        var arguments = args.makeIterator()
+        while let arg = arguments.next() {
+            if arg.hasPrefix("--") {
+                guard let value = arguments.next(), !value.hasPrefix("--") else { throw UsageError(usage) }
+                options[arg] = value
             } else {
                 positional.append(arg)
-                index += 1
             }
         }
-        guard let first = positional.first else { throw UsageError(usage) }
-        switch first {
+        switch positional.first {
         case "api":
             guard positional.count == 3 else { throw UsageError(usage) }
             let kinds: [String: APIKind] = ["ollama": .ollama, "deepseek": .deepseek,
                                             "openai": .openAI, "claude": .claudeGrant, "gemini": .gemini,
-                                            "opencode": .opencode]
+                                            "exa": .exa, "parallel": .parallel, "opencode": .opencode]
             guard let kind = kinds[positional[1].lowercased()] else { throw UsageError(usage) }
-            let cpaUpstream = options["--cpa-upstream"]
-            if kind == .gemini {
-                guard options["--day"] == nil, options["--amount"] == nil else { throw UsageError(usage) }
-                var balance: Double?
-                var expiresAt: Date?
-                if let raw = options["--balance"] {
-                    guard let value = Double(raw), value.isFinite else { throw UsageError("请填写有效的美元余额。") }
-                    balance = value
-                }
-                if let raw = options["--expires"] {
-                    guard let date = APISource.parseExpiryDate(raw) else { throw UsageError("到期日格式须为 YYYY-MM-DD。") }
-                    expiresAt = date
-                }
-                return .api(kind: kind, name: positional[2], day: nil, amount: nil, cpaUpstream: cpaUpstream,
-                            balance: balance, expiresAt: expiresAt)
+            let allowed: Set<String>
+            switch kind {
+            case .exa: allowed = ["--balance", "--amount"]
+            case .gemini: allowed = ["--balance", "--expires", "--cpa-upstream"]
+            case .parallel: allowed = ["--expires"]
+            default: allowed = ["--day", "--amount", "--cpa-upstream"]
             }
-            guard options["--balance"] == nil, options["--expires"] == nil else { throw UsageError(usage) }
+            guard allowed.isSuperset(of: options.keys) else { throw UsageError(usage) }
+            var balance: Double?
+            if let raw = options["--balance"] {
+                guard let value = Double(raw), value.isFinite else { throw UsageError("请填写有效的美元余额。") }
+                balance = value
+            }
+            var expiresAt: Date?
+            if let raw = options["--expires"] {
+                guard let date = APISource.parseExpiryDate(raw) else { throw UsageError("到期日格式须为 YYYY-MM-DD。") }
+                expiresAt = date
+            }
             var day: Int?
             var amount: Double?
             if let raw = options["--day"] {
@@ -95,10 +80,13 @@ enum KeyImport {
                 day = value
             }
             if let raw = options["--amount"] {
-                guard let value = Double(raw) else { throw UsageError("每期金额须为数字。") }
+                guard let value = Double(raw), kind != .exa || (value.isFinite && value > 0) else {
+                    throw UsageError(kind == .exa ? "每月赠额须为大于 0 的美元金额。" : "每期金额须为数字。")
+                }
                 amount = value
             }
-            return .api(kind: kind, name: positional[2], day: day, amount: amount, cpaUpstream: cpaUpstream)
+            return .api(kind: kind, name: positional[2], day: day, amount: amount, cpaUpstream: options["--cpa-upstream"],
+                        balance: balance, expiresAt: expiresAt)
         case "cpa":
             guard (2...3).contains(positional.count), options.isEmpty else { throw UsageError(usage) }
             return .cpa(name: positional[1], url: positional.count == 3 ? positional[2] : nil)

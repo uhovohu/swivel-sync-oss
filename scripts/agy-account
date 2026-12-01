@@ -203,8 +203,6 @@ def models(name):
 
 def remaining(record, group):
     """The tightest window of the group, or None when nothing usable is stored."""
-    if record.get("error") and not record.get("groups"):
-        return None
     for g in record.get("groups") or []:
         if group in g.get("name", "").lower():
             fractions = [b.get("remainingFraction") for b in g.get("buckets", [])]
@@ -235,8 +233,7 @@ def auto(args):
         records = {}
     scored = [(remaining(records.get(f"local/agy:{n}", {}), group), n) for n in names]
     known = [s for s in scored if s[0] is not None]
-    name = max(known)[1] if known else names[0]
-    left = dict((n, s) for s, n in scored)[name]
+    left, name = max(known, default=(None, names[0]))
     print(f"agy-auto: 用 {name}（{group} 组剩 {'未知' if left is None else f'{left:.0%}'}）", file=sys.stderr)
     run(name, args)
 

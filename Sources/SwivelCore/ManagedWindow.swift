@@ -9,24 +9,17 @@ final class ManagedWindow {
 
     var isOpen: Bool { window?.isVisible == true }
 
-    /// Shows the window if already created (updating its title and bringing it
-    /// to front), otherwise builds one hosting `content` and shows it.
     func show<Content: View>(title: String, @ViewBuilder content: () -> Content) {
-        if let window {
-            window.title = title
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            return
+        if window == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: content()))
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            self.window = window
         }
-        let host = NSHostingController(rootView: content())
-        let window = NSWindow(contentViewController: host)
-        window.title = title
-        window.styleMask = [.titled, .closable]
-        window.isReleasedWhenClosed = false
-        window.center()
-        self.window = window
+        window?.title = title
         NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        window?.makeKeyAndOrderFront(nil)
     }
 
     func close() { window?.close() }

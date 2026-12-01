@@ -13,9 +13,7 @@ final class UsageService: UsageServing {
         label: "com.swivel.usage", qos: .utility, attributes: .concurrent
     )
 
-    /// Query claude.ai for each account, in parallel, with one keychain read
-    /// for the batch. `completion` runs on the main thread once per account;
-    /// A failure carries a reason while the view model retains old numbers.
+    /// Each batch shares one keychain read and delivers one main-thread callback per account.
     func queryLive(accounts: [(name: String, dir: URL)],
                    completion: @escaping (String, Result<LiveUsage, LiveUsageError>) -> Void) {
         queue.async { [liveClient, queue] in

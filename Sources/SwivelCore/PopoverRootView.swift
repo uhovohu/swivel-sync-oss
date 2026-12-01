@@ -1,19 +1,5 @@
 import SwiftUI
 
-/// Main popover content — the successor to the old NSMenu. Same
-/// information architecture, one glass surface:
-///
-///   ┌──────────────────────────────┐
-///   │ ⚠ status banner (if degraded)│
-///   │ ▣ Personal          [Update] │   header: active account
-///   │ ──────────────────────────── │
-///   │ Usage · 5-hour window        │
-///   │ ▣ Personal    ▓▓▓░ 73%       │   account rows
-///   │ ▣ Work        ░░░░  ✓        │
-///   │ ＋ Add Account…              │
-///   │ ──────────────────────────── │
-///   │ ● operational           ⚙︎   │   footer
-///   └──────────────────────────────┘
 struct PopoverRootView: View {
     @ObservedObject var model: SwivelViewModel
     @ObservedObject var cpaStore: CPAStore
@@ -21,13 +7,13 @@ struct PopoverRootView: View {
     @AppStorage("selectedQuotaPage") private var selectedPage = "Claude"
     let actions: UIActions
 
-    private let popoverWidth: CGFloat = 280
+    private let style = CPAStyle(width: 280)
 
     var body: some View {
         PopoverContentLayout {
             content
         }
-        .frame(width: popoverWidth)
+        .frame(width: style.width)
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
         // The real glass is a behind-window NSVisualEffectView installed by
         // StatusItemController (a SwiftUI blur material can't blur through
@@ -51,11 +37,11 @@ struct PopoverRootView: View {
 
             pagePicker
             if page == "CLI" {
-                CPAPageView(localStore: localStore, style: CPAStyle(width: popoverWidth), openSettings: actions.localSettings)
+                CPAPageView(localStore: localStore, style: style, openSettings: actions.localSettings)
             } else if page == "CPA" {
-                CPAPageView(store: cpaStore, style: CPAStyle(width: popoverWidth), openSettings: actions.cpaSettings)
+                CPAPageView(store: cpaStore, style: style, openSettings: actions.cpaSettings)
             } else if page == "API" {
-                APIPageView(store: cpaStore, style: CPAStyle(width: popoverWidth), openSettings: actions.apiSettings)
+                APIPageView(store: cpaStore, style: style, openSettings: actions.apiSettings)
             } else if model.accounts.isEmpty {
                 onboarding
             } else {
@@ -69,8 +55,7 @@ struct PopoverRootView: View {
 
     private var pagePicker: some View {
         // All pages use the CPA page's sizes, so nothing shifts on a switch.
-        let style = CPAStyle(width: popoverWidth)
-        return HStack(spacing: style.controlGap) {
+        HStack(spacing: style.controlGap) {
             if visiblePages.count > 1 {
                 PageTabs(selection: $selectedPage, pages: visiblePages)
             } else {
@@ -86,8 +71,8 @@ struct PopoverRootView: View {
                 }
             }
         }
-        .padding(.leading, 19)
-        .padding(.trailing, 14)
+        .padding(.leading, style.leftMargin)
+        .padding(.trailing, style.rightMargin)
         .padding(.top, style.headerTop)
         .padding(.bottom, style.headerBottom)
     }
@@ -133,7 +118,7 @@ struct PopoverRootView: View {
                     .font(.system(size: 9))
                     .foregroundStyle(.secondary)
             }
-            .padding(.leading, 17)   // Swivel Sync: left margin matches the right icon column
+            .padding(.leading, 17)
             .padding(.trailing, 12)
             .padding(.vertical, 8)
             .background(MenuStyle.statusColor(for: status.level).opacity(0.12))
@@ -145,16 +130,11 @@ struct PopoverRootView: View {
 
     // MARK: - Accounts
 
-    /// Section header: usage-mode label on the left, the re-save control on
-    /// the right (only when there's an active account). The active account
-    /// itself is identified by the bold ✓ row below — no separate header
-    /// echoing it.
     private var sectionHeader: some View {
         // Same font and position as the CPA page's group title (TCS), so the
         // line stays put on a page switch. The icons ride in an overlay and
         // don't change the line's height.
-        let style = CPAStyle(width: popoverWidth)
-        return HStack(spacing: 0) {
+        HStack(spacing: 0) {
             Text("实时用量 · 5h / 7d")
                 .font(style.groupFont)
                 .foregroundStyle(.secondary)
@@ -174,8 +154,8 @@ struct PopoverRootView: View {
                 headerIcons
             }
         }
-        .padding(.leading, 19)   // Swivel Sync: left margin matches the right icon column
-        .padding(.trailing, 14)
+        .padding(.leading, style.leftMargin)
+        .padding(.trailing, style.rightMargin)
         .padding(.top, style.groupTop)
         .padding(.bottom, 4)
     }
@@ -208,12 +188,12 @@ struct PopoverRootView: View {
             sectionHeader
 
             ForEach(model.accounts) { account in
-                AccountRowView(account: account, actions: actions, style: CPAStyle(width: popoverWidth))
-                    .padding(.leading, 13)   // Swivel Sync: left margin matches the right icon column
+                AccountRowView(account: account, actions: actions, style: style)
+                    .padding(.leading, 13)
                     .padding(.trailing, 8)
             }
 
-            addAccountRow
+            addRow("添加账号…", help: "把当前 Claude 登录的账号存为新账号", action: actions.addAccount)
                 .padding(.top, 2)
                 .padding(.bottom, 8)
 
@@ -229,8 +209,7 @@ struct PopoverRootView: View {
     // MARK: - Gateways
 
     private var gatewaySection: some View {
-        let style = CPAStyle(width: popoverWidth)
-        return VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text("Gateway")
                     .font(style.groupFont)
@@ -243,8 +222,8 @@ struct PopoverRootView: View {
                     .lineLimit(1)
                     .padding(.trailing, style.rightInset)
             }
-                .padding(.leading, 19)
-                .padding(.trailing, 14)
+                .padding(.leading, style.leftMargin)
+                .padding(.trailing, style.rightMargin)
                 .padding(.top, style.groupTop)
                 .padding(.bottom, 4)
 
@@ -259,10 +238,6 @@ struct PopoverRootView: View {
                 .padding(.top, 2)
                 .padding(.bottom, 8)
         }
-    }
-
-    private var addAccountRow: some View {
-        addRow("添加账号…", help: "把当前 Claude 登录的账号存为新账号", action: actions.addAccount)
     }
 
     private func addRow(_ title: String, help: String, action: @escaping () -> Void) -> some View {
@@ -280,7 +255,7 @@ struct PopoverRootView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(HoverHighlightButtonStyle())
-        .padding(.leading, 13)   // Swivel Sync: left margin matches the right icon column
+        .padding(.leading, 13)
         .padding(.trailing, 8)
         .help(help)
     }
@@ -314,24 +289,15 @@ struct PopoverRootView: View {
 
     private var footer: some View {
         HStack(spacing: 8) {
-            if page == "CLI" {
-                Text("\(localStore.selections.count) CLI")
-                    .font(CPAStyle(width: popoverWidth).footerFont)
-                    .foregroundStyle(.secondary)
-            } else if page == "CPA" {
-                let quickCount = cpaStore.quickSources.count
-                Text("\(cpaStore.sources.count) CPA" + (quickCount > 0 ? " · \(quickCount) Quick" : ""))
-                    .font(CPAStyle(width: popoverWidth).footerFont)
-                    .foregroundStyle(.secondary)
-            } else if page == "API" {
-                Text("\(cpaStore.apiSources.count) API")
-                    .font(CPAStyle(width: popoverWidth).footerFont)
+            if let footerCount {
+                footerCount
+                    .font(style.footerFont)
                     .foregroundStyle(.secondary)
             } else {
                 Button(action: actions.openStatusPage) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(footerStatusColor)
+                            .fill(MenuStyle.statusColor(for: model.serviceStatus?.level))
                             .frame(width: 7, height: 7)
                         Text(footerStatusText)
                             .font(.system(size: 11))
@@ -348,14 +314,20 @@ struct PopoverRootView: View {
 
             settingsMenu
         }
-        .padding(.leading, 19)   // Swivel Sync: left margin matches the right icon column
-        .padding(.trailing, 14)
+        .padding(.leading, style.leftMargin)
+        .padding(.trailing, style.rightMargin)
         .padding(.vertical, 9)
     }
 
-    private var footerStatusColor: Color {
-        guard let status = model.serviceStatus else { return Color(.systemGray) }
-        return MenuStyle.statusColor(for: status.level)
+    private var footerCount: Text? {
+        switch page {
+        case "CLI": return Text("\(localStore.selections.count) CLI")
+        case "CPA":
+            let quick = cpaStore.quickSources.count
+            return Text("\(cpaStore.sources.count) CPA" + (quick > 0 ? " · \(quick) Quick" : ""))
+        case "API": return Text("\(cpaStore.apiSources.count) API")
+        default: return nil
+        }
     }
 
     private var footerStatusText: String {
@@ -467,27 +439,22 @@ struct HoverHighlightButtonStyle: ButtonStyle {
 
 /// Pops a native menu at the mouse location; items run Swift closures.
 final class ClosureMenu: NSObject {
-    private let handlers: [() -> Void]
-    private init(_ handlers: [() -> Void]) { self.handlers = handlers }
+    private let action: () -> Void
+    private init(_ action: @escaping () -> Void) { self.action = action }
 
-    @objc private func fire(_ sender: NSMenuItem) { handlers[sender.tag]() }
+    @objc private func fire() { action() }
 
     static func popUp(_ items: [(String, () -> Void)?]) {
-        let target = ClosureMenu(items.compactMap { $0?.1 })
         let menu = NSMenu()
-        var idx = 0
         for item in items {
-            guard let (title, _) = item else { menu.addItem(.separator()); continue }
-            let mi = NSMenuItem(title: title, action: #selector(fire(_:)), keyEquivalent: "")
+            guard let (title, action) = item else { menu.addItem(.separator()); continue }
+            let target = ClosureMenu(action)
+            let mi = NSMenuItem(title: title, action: #selector(fire), keyEquivalent: "")
+            mi.representedObject = target  // NSMenuItem.target is weak.
             mi.target = target
-            mi.tag = idx
-            idx += 1
             menu.addItem(mi)
         }
-        // Keep the target alive while the menu is open (popUp is modal).
-        withExtendedLifetime(target) {
-            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 }
 
@@ -530,9 +497,6 @@ struct RefreshButton: View {
     }
 }
 
-/// The page switch at the top of the popover. Drawn by hand, because the
-/// system segmented control fixes its own font: 12-point semibold labels, the
-/// same weight selected or not — the selected page differs by color only.
 private struct PageTabs: View {
     @Binding var selection: String
     let pages: [String]

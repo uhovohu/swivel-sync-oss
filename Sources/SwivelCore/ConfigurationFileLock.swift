@@ -14,7 +14,6 @@ enum ConfigurationFileLock {
         guard descriptor >= 0 else { throw POSIXError(.EIO) }
         defer { close(descriptor) }
         guard flock(descriptor, LOCK_EX) == 0 else { throw POSIXError(.EIO) }
-        defer { flock(descriptor, LOCK_UN) }
         return try body()
     }
 }

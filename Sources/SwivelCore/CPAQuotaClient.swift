@@ -19,10 +19,16 @@ enum APIKind: String, Codable, CaseIterable, Sendable {
     case openAI
     case claudeGrant
     case gemini
+    case exa
+    case parallel
     case opencode
 
-    var requiresSecret: Bool { self != .gemini }
+    var requiresSecret: Bool { self != .gemini && self != .exa && self != .parallel }
     var supportsCPABilling: Bool { self == .openAI || self == .claudeGrant || self == .gemini }
+    /// Balance the user enters by hand and spends down locally or from CPA billing.
+    var usesEnteredBalance: Bool { self == .gemini || self == .exa }
+    /// A hand-entered expiry date (lasting the whole day) applies.
+    var usesEnteredExpiry: Bool { self == .gemini || self == .parallel }
 
     var title: String {
         switch self {
@@ -31,6 +37,8 @@ enum APIKind: String, Codable, CaseIterable, Sendable {
         case .openAI: return "OpenAI 赠额"
         case .claudeGrant: return "Claude 赠额"
         case .gemini: return "Gemini"
+        case .exa: return "Exa"
+        case .parallel: return "Parallel"
         case .opencode: return "OpenCode Go"
         }
     }
@@ -79,10 +87,6 @@ struct APISource: Codable, Identifiable, Equatable, Sendable {
     var balanceSetAt: Date? = nil
     var expiresAt: Date? = nil
 
-    private enum CodingKeys: String, CodingKey {
-        case id, kind, name, grantDay, grantAmount, cpaBilling, balance, balanceSetAt, expiresAt
-    }
-
     private enum LegacyKeys: String, CodingKey { case cpaUpstream }
     private static let cpaIDs = CodingUserInfoKey(rawValue: "cpaIDs")!
 
@@ -93,7 +97,7 @@ struct APISource: Codable, Identifiable, Equatable, Sendable {
     }
 
     /// A hand-entered expiry date lasts through that whole day (system time zone).
-    var expiryEnd: Date? { expiresAt?.addingTimeInterval(86_400) }
+    var expiryEnd: Date? { expiresAt.flatMap { Calendar.current.date(byAdding: .day, value: 1, to: $0) } }
 
     static let expiryDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -175,11 +179,25 @@ struct APIBalance: Sendable {
     var balance: Double? = nil
     var allowance: Double? = nil
     var expiresAt: Date? = nil
+    var permanentBalance: Double? = nil
     var error: String? = nil
     var cpaCost: Double? = nil
     /// OpenCode Go's rolling/weekly/monthly windows, shown as progress bars.
     var subscriptionWindows: [CPAQuotaBucket] = []
     var cooldowns: [CPACooldown] = []
+}
+
+/// One entry of Exa's local spend ledger.
+struct ExaSpendEntry: Equatable, Sendable {
+    var ts: Date
+    var cost: Double
+}
+
+/// Exa's two balances after applying the local ledger: this month's grant left
+/// and the permanent amount left after each month's grant is exhausted.
+struct ExaBalance: Equatable, Sendable {
+    var monthly: Double
+    var permanent: Double
 }
 
 /// One entry of a CPA's auth-files list, with what a quota query needs.
@@ -249,7 +267,7 @@ final class CPAQuotaClient: @unchecked Sendable {
             let plan = string(subscription?["subscription_type"])
             account.plan = plan == "QUICK_LITE_FREE_TRIAL" ? "Plus 试用" : plan
             account.groups = [CPAQuotaGroup(name: "", buckets: [
-                quickBucket("S", session), quickBucket("1M", monthly)
+                quickBucket("S", session), quickBucket("M", monthly)
             ])]
             if let minutes = number(session["resume_in_minutes"]), minutes > 0 {
                 account.cooldowns = [CPACooldown(model: "会话", until: fetchedAt.addingTimeInterval(minutes * 60))]
@@ -268,7 +286,7 @@ final class CPAQuotaClient: @unchecked Sendable {
                               resetTime: date(bucket["resets_at"]))
     }
 
-    /// Enabled accounts, in display order (Codex, Antigravity, Claude, xAI, others).
+    /// Enabled accounts, grouped by provider in display order.
     func authFiles(source: CPASource, secret: String) async throws -> [CPAAuthFile] {
         let url = try endpoint(source.baseURL, path: "/v0/management/auth-files")
         let json = try await get(url, secret: secret, isCPA: true)
@@ -279,32 +297,30 @@ final class CPAQuotaClient: @unchecked Sendable {
     func parseAuthFiles(_ json: [String: Any]) throws -> [CPAAuthFile] {
         guard let files = json["files"] as? [[String: Any]] else { throw QueryError.invalidResponse }
         let rank = ["codex": 0, "antigravity": 1, "gemini-web2api": 2, "claude": 3, "xai": 4]
-        return files.enumerated().compactMap { index, file -> (Int, CPAAuthFile)? in
+        return files.enumerated().compactMap { index, file -> CPAAuthFile? in
             if file["disabled"] as? Bool == true { return nil }
             let scopes = [file, file["metadata"] as? [String: Any] ?? [:], file["attributes"] as? [String: Any] ?? [:]]
-            func first(_ keys: [String]) -> String? {
-                for scope in scopes { for key in keys { if let value = string(scope[key]) { return value } } }
-                return nil
-            }
-            // Codex keeps the plan and ChatGPT account id in the id token
-            // (already decoded by the CPA, or a raw JWT).
-            let idTokens = scopes.compactMap { claims($0["id_token"]) }
-            func claim(_ keys: [String]) -> String? {
-                for token in idTokens { for key in keys { if let value = string(token[key]) { return value } } }
+            // The CPA may supply decoded claims or a raw JWT.
+            let accountScopes = scopes + scopes.compactMap { claims($0["id_token"]) }
+            func first(_ keys: [String], in sources: [[String: Any]]) -> String? {
+                for source in sources {
+                    for key in keys {
+                        if let value = string(source[key]) { return value }
+                    }
+                }
                 return nil
             }
             let name = string(file["name"]) ?? string(file["id"]) ?? "account-\(index)"
             let kind = (string(file["type"]) ?? string(file["provider"]) ?? "unknown").lowercased()
             let email = string(file["email"]) ?? string(file["account"]) ?? string(file["label"]) ?? ""
-            let entry = CPAAuthFile(
+            return CPAAuthFile(
                 id: name, kind: kind, email: email,
                 authIndex: string(file["auth_index"]) ?? string(file["authIndex"]) ?? "",
-                planType: (first(["plan_type", "planType"]) ?? claim(["plan_type", "planType"]))?.lowercased(),
-                chatgptAccountID: first(["chatgpt_account_id", "chatgptAccountId"])
-                    ?? claim(["chatgpt_account_id", "chatgptAccountId"]),
-                projectID: first(["project_id", "projectId"])
+                planType: first(["plan_type", "planType"], in: accountScopes)?.lowercased(),
+                chatgptAccountID: first(["chatgpt_account_id", "chatgptAccountId"], in: accountScopes),
+                projectID: first(["project_id", "projectId"], in: scopes)
                     ?? string((file["attributes"] as? [String: Any])?["gemini_virtual_project"]),
-                xaiUserID: first(["sub", "subject", "user_id", "userId"]),
+                xaiUserID: first(["sub", "subject", "user_id", "userId"], in: scopes),
                 cooldowns: (file["cooldowns"] as? [Any] ?? []).compactMap { raw in
                     guard let cooldown = raw as? [String: Any],
                           let model = cooldown["model_key"] as? String,
@@ -312,12 +328,7 @@ final class CPAQuotaClient: @unchecked Sendable {
                           let until = date(cooldown["retry_at"]) else { return nil }
                     return CPACooldown(model: model, until: until)
                 })
-            return (index, entry)
-        }.sorted {
-            let lhs = rank[$0.1.kind, default: 5]
-            let rhs = rank[$1.1.kind, default: 5]
-            return lhs == rhs ? $0.0 < $1.0 : lhs < rhs
-        }.map { $0.1 }
+        }.sorted { rank[$0.kind, default: 5] < rank[$1.kind, default: 5] }
     }
 
     /// One account's quota, through the CPA's api-call forwarder.
@@ -371,6 +382,22 @@ final class CPAQuotaClient: @unchecked Sendable {
                 }
                 let cost = try await cpaCost(cpaSources, refs: source.cpaBilling, start: start, end: now)
                 return APIBalance(balance: balance - cost, expiresAt: source.expiryEnd, cpaCost: cost)
+            case .exa:
+                guard let permanent = source.balance, permanent.isFinite, let start = source.balanceSetAt else {
+                    throw QueryError.invalidBalance
+                }
+                guard let monthly = source.grantAmount, monthly.isFinite, monthly > 0 else {
+                    throw QueryError.invalidGrant
+                }
+                let entries = Self.exaSpentEntries(at: Self.exaSpendFile)
+                let remaining = Self.exaBalance(entries: entries, setAt: start, permanent: permanent,
+                                                monthlyGrant: monthly, now: now)
+                let monthStart = Self.utcCalendar.date(from: Self.utcCalendar.dateComponents([.year, .month], from: now))!
+                let nextReset = Self.utcCalendar.date(byAdding: .month, value: 1, to: monthStart)!
+                return APIBalance(balance: remaining.monthly, allowance: monthly, expiresAt: nextReset,
+                                  permanentBalance: remaining.permanent)
+            case .parallel:
+                return try await parallelBalance(source: source)
             case .opencode:
                 return try await opencodeBalance(secret: secret)
             }
@@ -396,7 +423,7 @@ final class CPAQuotaClient: @unchecked Sendable {
             throw QueryError.opencodeNoEntitlement
         }
         guard let usage = dictionary(json["usage"]) else { throw QueryError.invalidResponse }
-        let labels = [("5h", "rolling"), ("7d", "weekly"), ("1M", "monthly")]
+        let labels = [("5h", "rolling"), ("7d", "weekly"), ("M", "monthly")]
         var windows: [CPAQuotaBucket] = []
         var cooldowns: [CPACooldown] = []
         for (label, key) in labels {
@@ -408,6 +435,106 @@ final class CPAQuotaClient: @unchecked Sendable {
             if string(window["status"]) == "rate-limited", let reset { cooldowns.append(CPACooldown(model: label, until: reset)) }
         }
         return APIBalance(subscriptionWindows: windows, cooldowns: cooldowns)
+    }
+
+    /// Parallel: OAuth refresh, then the official service balance. The
+    /// refreshed token (with its rotated `refresh_token`) is written back
+    /// atomically, because the server invalidates the previous one.
+    private func parallelBalance(source: APISource) async throws -> APIBalance {
+        let (clientID, token) = try Self.parallelAuth()
+        guard let refreshToken = token["refresh_token"] as? String,
+              !refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw QueryError.parallelMissingAuth
+        }
+
+        let refresh = formRequest("https://platform.parallel.ai/getServiceKeys/token", fields: [
+            ("grant_type", "refresh_token"), ("client_id", clientID), ("refresh_token", refreshToken)
+        ])
+        let refreshed: [String: Any]
+        do {
+            refreshed = try await send(refresh, isCPA: false)
+        } catch QueryError.http(let status, false) where (400...499).contains(status) {
+            throw QueryError.parallelAuthExpired
+        }
+        guard let accessToken = refreshed["access_token"] as? String,
+              !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw QueryError.invalidResponse
+        }
+        try? Self.writeParallelToken(refreshed, keepingRefreshFrom: token)
+
+        var balance = URLRequest(url: URL(string: "https://api.parallel.ai/account/service/v1/balance")!,
+                                  timeoutInterval: 20)
+        balance.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        balance.setValue("application/json", forHTTPHeaderField: "Accept")
+        let json = try await send(balance, isCPA: false)
+        guard let credit = number(json["credit_balance_cents"]),
+              let pending = number(json["pending_debit_balance_cents"]) else {
+            throw QueryError.invalidResponse
+        }
+        return APIBalance(balance: (credit - pending) / 100, expiresAt: source.expiryEnd)
+    }
+
+    /// Parallel: RFC 8628 device authorization. Opens the provider's
+    /// verification page in the browser, then polls the token endpoint until
+    /// the user approves or the code expires. On success the fresh
+    /// `access_token`/`refresh_token` pair replaces `oauth-token.json`.
+    func authorizeParallel(open: @escaping @MainActor (URL) -> Void) async throws {
+        let clientID = try Self.parallelClientID()
+
+        let codeRequest = formRequest(
+            "https://platform.parallel.ai/getServiceKeys/device/code",
+            fields: [("client_id", clientID), ("scope", "balance:read usage:read")])
+        let (codeStatus, codeBody) = try await postForm(codeRequest)
+        guard (200...299).contains(codeStatus) else { throw QueryError.http(codeStatus, false) }
+        guard let deviceCode = string(codeBody["device_code"]),
+              let verificationURI = string(codeBody["verification_uri"]),
+              let expires = number(codeBody["expires_in"]), expires > 0 else {
+            throw QueryError.invalidResponse
+        }
+        let verificationComplete = string(codeBody["verification_uri_complete"])
+        let interval = max(1, Int(number(codeBody["interval"]) ?? 5))
+
+        guard let openURL = URL(string: verificationComplete ?? verificationURI) else {
+            throw QueryError.invalidURL
+        }
+        await open(openURL)
+
+        let poll = formRequest(
+            "https://platform.parallel.ai/getServiceKeys/token",
+            fields: [
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", deviceCode),
+                ("client_id", clientID)
+            ])
+        let deadline = Date().addingTimeInterval(expires)
+        var delay = TimeInterval(interval)
+        while true {
+            try Task.checkCancellation()
+            guard Date() < deadline else { throw QueryError.parallelAuthTimeout }
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            try Task.checkCancellation()
+
+            let (status, body) = try await postForm(poll)
+            if (200...299).contains(status) {
+                guard string(body["access_token"]) != nil, string(body["refresh_token"]) != nil else {
+                    throw QueryError.invalidResponse
+                }
+                try Self.writeParallelToken(body, keepingRefreshFrom: [:])
+                return
+            }
+            switch string(body["error"]) {
+            case "authorization_pending":
+                break
+            case "slow_down":
+                delay += 5
+            case "access_denied":
+                throw QueryError.parallelAccessDenied
+            case "expired_token":
+                throw QueryError.parallelAuthTimeout
+            default:
+                throw QueryError.http(status, false)
+            }
+        }
     }
 
     func testAPIConnection(source: APISource, secret: String) async -> String? {
@@ -698,14 +825,7 @@ final class CPAQuotaClient: @unchecked Sendable {
             string($0["quota_provider"])?.lowercased() == file.kind
         }).flatMap({ string($0["id"]) }) else { throw QueryError.unsupportedKind }
         let path = "/v0/management/plugins/" + (id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id) + "/quota"
-        var request = URLRequest(url: try endpoint(source.baseURL, path: path), timeoutInterval: 30)
-        request.httpMethod = "POST"
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["auth_index": file.authIndex])
-        request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
-        request.setValue("curl/8", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let json = try await send(request, isCPA: true)
+        let json = try await postCPA(source, secret: secret, path: path, payload: ["auth_index": file.authIndex])
         var groups: [CPAQuotaGroup] = []
         for (index, rawGroup) in (json["groups"] as? [[String: Any]] ?? []).enumerated() {
             let name = string(rawGroup["displayName"] ?? rawGroup["display_name"]) ?? "Quota Group \(index + 1)"
@@ -735,17 +855,9 @@ final class CPAQuotaClient: @unchecked Sendable {
         guard !secret.isEmpty else { throw QueryError.missingSecret }
         var payload: [String: Any] = ["auth_index": authIndex, "method": method, "url": url, "header": header]
         if let data { payload["data"] = data }
-        var request = URLRequest(url: try endpoint(source.baseURL, path: "/v0/management/api-call"),
-                                 timeoutInterval: 30)
-        request.httpMethod = "POST"
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
-        request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
-        request.setValue("curl/8", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
         let reply: [String: Any]
         do {
-            reply = try await send(request, isCPA: true)
+            reply = try await postCPA(source, secret: secret, path: "/v0/management/api-call", payload: payload)
         } catch QueryError.http(404, true) {
             throw QueryError.unsupported
         }
@@ -753,12 +865,23 @@ final class CPAQuotaClient: @unchecked Sendable {
             throw QueryError.invalidResponse
         }
         guard (200...299).contains(status) else { throw QueryError.upstream(status) }
-        var body = reply["body"]
-        if let text = body as? String, let data = text.data(using: .utf8) {
-            body = try? JSONSerialization.jsonObject(with: data)
+        let body = reply["body"]
+        if let text = body as? String {
+            return try jsonObject(Data(text.utf8))
         }
         guard let json = body as? [String: Any] else { throw QueryError.invalidResponse }
         return json
+    }
+
+    private func postCPA(_ source: CPASource, secret: String, path: String, payload: [String: Any]) async throws -> [String: Any] {
+        var request = URLRequest(url: try endpoint(source.baseURL, path: path), timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+        request.setValue("curl/8", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return try await send(request, isCPA: true)
     }
 
     private static let utcCalendar: Calendar = {
@@ -939,9 +1062,8 @@ final class CPAQuotaClient: @unchecked Sendable {
         var entries = page.entries
         var total = page.total
         var visitedCursors: Set<String> = []
-        var paginated = false
-        while entries.count < total, let cursor = page.next, visitedCursors.insert(cursor).inserted {
-            paginated = true
+        while entries.count < total, let cursor = page.next {
+            visitedCursors.insert(cursor)
             page = try await events(limit: limit, cursor: cursor)
             guard !page.entries.isEmpty, page.next.map({ !visitedCursors.contains($0) }) ?? true else {
                 throw QueryError.invalidResponse
@@ -953,7 +1075,7 @@ final class CPAQuotaClient: @unchecked Sendable {
         // entry. Once we've paged via cursors and reached the last page (no
         // more `next`), the server may have appended new events while we were
         // paging and bumped `total` past what we collected — that's not truncation.
-        if paginated {
+        if !visitedCursors.isEmpty {
             guard page.next == nil else { throw QueryError.invalidResponse }
         } else {
             guard entries.count == total else { throw QueryError.invalidResponse }
@@ -986,11 +1108,8 @@ final class CPAQuotaClient: @unchecked Sendable {
         guard CPAAddress.isValid(base), var parts = URLComponents(string: base) else {
             throw QueryError.invalidURL
         }
-        parts.path = parts.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            .split(separator: "/").map(String.init).joined(separator: "/")
-        parts.path = (parts.path.isEmpty ? "" : "/" + parts.path) + path
+        parts.path = parts.path.split(separator: "/").map { "/" + $0 }.joined() + path
         parts.queryItems = items.isEmpty ? nil : items
-        parts.fragment = nil
         guard let url = parts.url else { throw QueryError.invalidURL }
         return url
     }
@@ -1006,19 +1125,50 @@ final class CPAQuotaClient: @unchecked Sendable {
         return json
     }
 
+    private func formRequest(_ url: String, fields: [(String, String)]) -> URLRequest {
+        var request = URLRequest(url: URL(string: url)!, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        var components = URLComponents()
+        components.queryItems = fields.map { URLQueryItem(name: $0.0, value: $0.1) }
+        // Form decoders interpret a literal plus as a space.
+        let encoded = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") ?? ""
+        request.httpBody = Data(encoded.utf8)
+        return request
+    }
+
+    /// The device flow reads the JSON error even on HTTP 400.
+    private func postForm(_ request: URLRequest) async throws -> (Int, [String: Any]) {
+        let (status, data) = try await responseData(request, isCPA: false, cancellable: true)
+        return (status, try jsonObject(data))
+    }
+
     private func send(_ request: URLRequest, isCPA: Bool,
                       delegate: (any URLSessionTaskDelegate)? = nil) async throws -> [String: Any] {
+        let (status, data) = try await responseData(request, isCPA: isCPA, delegate: delegate)
+        guard (200...299).contains(status) else { throw QueryError.http(status, isCPA) }
+        return try jsonObject(data)
+    }
+
+    private func responseData(_ request: URLRequest, isCPA: Bool, cancellable: Bool = false,
+                              delegate: (any URLSessionTaskDelegate)? = nil) async throws -> (Int, Data) {
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request, delegate: delegate)
         } catch {
+            if cancellable && Task.isCancelled { throw CancellationError() }
             throw QueryError.connection((error as? URLError)?.code == .timedOut, isCPA: isCPA)
         }
         guard let http = response as? HTTPURLResponse else { throw QueryError.invalidResponse }
-        guard (200...299).contains(http.statusCode) else { throw QueryError.http(http.statusCode, isCPA) }
-        guard let object = try? JSONSerialization.jsonObject(with: data),
-              let json = object as? [String: Any] else { throw QueryError.invalidResponse }
+        return (http.statusCode, data)
+    }
+
+    private func jsonObject(_ data: Data) throws -> [String: Any] {
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw QueryError.invalidResponse
+        }
         return json
     }
 
@@ -1069,11 +1219,114 @@ final class CPAQuotaClient: @unchecked Sendable {
             return Date(timeIntervalSince1970: epoch > 1_000_000_000_000 ? epoch / 1000 : epoch)
         }
         guard let string = value as? String else { return nil }
+        return Self.isoDate(string)
+    }
+
+    // MARK: - Exa local ledger and Parallel OAuth files
+
+    static var exaSpendFile: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/search/exa-spend.jsonl")
+    }
+
+    static var parallelConfigDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/parallel")
+    }
+
+    static var parallelClientIDFile: URL {
+        parallelConfigDirectory.appendingPathComponent("oauth-client-id")
+    }
+
+    static var parallelTokenFile: URL {
+        parallelConfigDirectory.appendingPathComponent("oauth-token.json")
+    }
+
+    /// Parses Exa's JSONL spend ledger. A missing file counts as no spend;
+    /// lines that don't parse are skipped.
+    static func exaSpentEntries(at url: URL) -> [ExaSpendEntry] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return text.split(separator: "\n").compactMap { line in
+            guard let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                  let rawDate = object["ts"] as? String,
+                  let date = isoDate(rawDate),
+                  let cost = (object["cost"] as? NSNumber)?.doubleValue, cost.isFinite else { return nil }
+            return ExaSpendEntry(ts: date, cost: cost)
+        }
+    }
+
+    /// Exa's remaining balances from the local ledger, per UTC calendar month.
+    /// Each month starts with `monthlyGrant`; what exceeds it draws down the
+    /// permanent balance. Only spend at or after `setAt` draws down permanent,
+    /// while any current-month spend (even before `setAt`) reduces the grant.
+    static func exaBalance(entries: [ExaSpendEntry], setAt: Date, permanent: Double,
+                           monthlyGrant: Double, now: Date) -> ExaBalance {
+        let calendar = utcCalendar
+        let currentMonth = calendar.dateComponents([.year, .month], from: now)
+        var monthlySpent = 0.0
+        var permanentSpent = 0.0
+        var monthSpent = 0.0
+        var monthKey: DateComponents?
+        for entry in entries.sorted(by: { $0.ts < $1.ts }) {
+            let key = calendar.dateComponents([.year, .month], from: entry.ts)
+            if key != monthKey {
+                monthKey = key
+                monthSpent = 0
+            }
+            let before = monthSpent
+            monthSpent += entry.cost
+            if key == currentMonth {
+                monthlySpent += entry.cost
+            }
+            if entry.ts >= setAt {
+                permanentSpent += max(0, monthSpent - monthlyGrant) - max(0, before - monthlyGrant)
+            }
+        }
+        return ExaBalance(monthly: max(0, monthlyGrant - monthlySpent),
+                          permanent: permanent - permanentSpent)
+    }
+
+    private static func isoDate(_ string: String) -> Date? {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = formatter.date(from: string) { return date }
         formatter.formatOptions = [.withInternetDateTime]
         return formatter.date(from: string)
+    }
+
+    private static func parallelClientID() throws -> String {
+        guard let value = try? String(contentsOf: parallelClientIDFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            throw QueryError.parallelMissingAuth
+        }
+        return value
+    }
+
+    private static func parallelAuth() throws -> (clientID: String, token: [String: Any]) {
+        let clientID = try parallelClientID()
+        guard let tokenData = try? Data(contentsOf: Self.parallelTokenFile),
+              let token = (try? JSONSerialization.jsonObject(with: tokenData)) as? [String: Any] else {
+            throw QueryError.parallelMissingAuth
+        }
+        return (clientID, token)
+    }
+
+    /// Atomically replaces the OAuth token file, keeping the old refresh token
+    /// when the refresh response omitted it.
+    private static func writeParallelToken(_ refreshed: [String: Any], keepingRefreshFrom token: [String: Any]) throws {
+        var updated = refreshed
+        if updated["refresh_token"] == nil, let existing = token["refresh_token"] {
+            updated["refresh_token"] = existing
+        }
+        let data = try JSONSerialization.data(withJSONObject: updated)
+        let url = Self.parallelTokenFile
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        let temporary = url.deletingLastPathComponent()
+            .appendingPathComponent(".oauth-token-\(UUID().uuidString).tmp")
+        try data.write(to: temporary, options: .atomic)
+        if rename(temporary.path, url.path) != 0 {
+            try? FileManager.default.removeItem(at: temporary)
+            throw POSIXError(.EIO)
+        }
     }
 
     /// True for failures of the CPA itself (wrong management key, no
@@ -1105,6 +1358,10 @@ final class CPAQuotaClient: @unchecked Sendable {
         case unsupportedKind
         case opencodeInvalidKey
         case opencodeNoEntitlement
+        case parallelMissingAuth
+        case parallelAuthExpired
+        case parallelAccessDenied
+        case parallelAuthTimeout
 
         var errorDescription: String? {
             switch self {
@@ -1130,6 +1387,10 @@ final class CPAQuotaClient: @unchecked Sendable {
             case .unsupportedKind: return "暂不支持查询这类账号的额度"
             case .opencodeInvalidKey: return "密钥无效"
             case .opencodeNoEntitlement: return "没有 Go 订阅，或密钥不在覆盖范围"
+            case .parallelMissingAuth: return "未授权，到 API 设置里授权"
+            case .parallelAuthExpired: return "授权失效，到 API 设置里重新授权"
+            case .parallelAccessDenied: return "已拒绝授权"
+            case .parallelAuthTimeout: return "授权超时，请重试"
             }
         }
     }

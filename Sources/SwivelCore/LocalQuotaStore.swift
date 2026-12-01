@@ -29,7 +29,8 @@ final class LocalQuotaStore: ObservableObject {
     init(manager: ProfileManager, records: QuotaRecordStore = .shared) {
         self.manager = manager
         self.records = records
-        selections = manager.localLogins().filter { saved in LocalLogin.registry.contains { $0.id == saved.id } }
+        let knownIDs = Set(LocalLogin.registry.map(\.id))
+        selections = manager.localLogins().filter { knownIDs.contains($0.id) }
         recordsObserver = records.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -118,7 +119,9 @@ final class LocalQuotaStore: ObservableObject {
     }
 
     private func query(_ login: LocalLogin, key: String) async {
-        guard await Task.detached(operation: { login.isPresent() }).value else {
+        let present = await Task.detached { login.isPresent() }.value
+        guard !Task.isCancelled else { return }
+        guard present else {
             sessions[login.id] = nil
             records.update(key) { $0.error = "未找到 CLI 登录，请检查登录状态。" }
             return
@@ -145,9 +148,11 @@ final class LocalQuotaStore: ObservableObject {
                 try Task.checkCancellation()
                 sessions[login.id] = session
             }
-            var file = session.file ?? CPAAuthFile(id: login.id, kind: login.kind, email: "", authIndex: "")
-            if session.file == nil {
-                file = try await login.prepare(file, session.access.value, client)
+            let file: CPAAuthFile
+            if let cached = session.file {
+                file = cached
+            } else {
+                file = try await login.prepare(token: session.access.value, client: client)
                 try Task.checkCancellation()
                 session.file = file
                 sessions[login.id] = session

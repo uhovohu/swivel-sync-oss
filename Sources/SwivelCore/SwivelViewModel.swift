@@ -14,9 +14,9 @@ struct AccountDisplay: Identifiable {
     /// Last failed live query; old successful numbers remain visible.
     var usageError: String?
     /// Swivel Sync: usage queries turned off for this account.
-    var usageOff = false
+    let usageOff: Bool
     /// A live query for this account is in flight.
-    var isQuerying = false
+    var isQuerying: Bool
 
     var id: String { name }
 }
@@ -60,20 +60,14 @@ struct UIActions {
     var openSyncBackups: () -> Void = {}
 }
 
-/// Single observable source of truth for the SwiftUI popover. Owned by
-/// AppDelegate, which calls `refresh()`
-/// everywhere it used to call `rebuildMenu()` — the menu was rebuilt
-/// from scratch each time; here the published snapshot is rebuilt
-/// instead and SwiftUI re-renders what changed.
 final class SwivelViewModel: ObservableObject {
     @Published private(set) var accounts: [AccountDisplay] = []
     @Published private(set) var activeName: String?
     @Published private(set) var serviceStatus: ClaudeStatusSnapshot?
     @Published private(set) var gateways: [Gateway] = []
     @Published private(set) var activeGatewayID: String?
-    /// Per gateway id, its models' 1d/7d tokens (local transcripts only).
+    /// Per gateway id, its models' 1d/7d tokens (local usage ledgers).
     @Published private(set) var gatewayUsage: [String: [GatewayModelUsage]] = [:]
-    private let usageScanner = GatewayUsageScanner()
     private var scanningGatewayUsage = false
     private let manager: ProfileManager
     private let statusChecker: ClaudeStatusChecker
@@ -88,10 +82,10 @@ final class SwivelViewModel: ObservableObject {
     /// Accounts with a live query in flight.
     private var querying: Set<String> = []
     /// The subset started by a whole-page query (button, notification, …).
-    private var batchQuerying: Set<String> = []
+    @Published private var batchQuerying: Set<String> = []
     /// True while a whole-page live query is running; spins the page's
     /// refresh icon.
-    @Published private(set) var isQueryingUsage = false
+    var isQueryingUsage: Bool { !batchQuerying.isEmpty }
 
     init(manager: ProfileManager, statusChecker: ClaudeStatusChecker,
          records: QuotaRecordStore = .shared, usageService: UsageServing = UsageService(),
@@ -119,9 +113,7 @@ final class SwivelViewModel: ObservableObject {
         dispatchPrecondition(condition: .onQueue(.main))
 
         let profiles = manager.listProfiles()
-        let active = manager.activeProfile()
-
-        activeName = active
+        activeName = manager.activeProfile()
         serviceStatus = statusChecker.latest
 
         gateways = manager.gateways()
@@ -131,15 +123,14 @@ final class SwivelViewModel: ObservableObject {
         let usageOffList = manager.usageDisabled()
         accounts = profiles.map { name in
             // In gateway mode the ✓ belongs to the gateway.
-            let isActive = (name == active && activeGatewayID == nil)
-            let off = usageOffList.contains(name)
+            let record = records.record(QuotaRecordStore.claudeKey(name))
             return AccountDisplay(
                 name: name,
                 colorHex: manager.profileColorHex(for: name),
-                isActive: isActive,
-                liveUsage: recordedLive(name),
-                usageError: records.record(QuotaRecordStore.claudeKey(name))?.error,
-                usageOff: off,
+                isActive: name == activeName && activeGatewayID == nil,
+                liveUsage: recordedLive(record),
+                usageError: record?.error,
+                usageOff: usageOffList.contains(name),
                 isQuerying: querying.contains(name)
             )
         }
@@ -151,17 +142,14 @@ final class SwivelViewModel: ObservableObject {
     private func refreshGatewayUsage() {
         guard !gateways.isEmpty, !scanningGatewayUsage else { return }
         scanningGatewayUsage = true
-        let scanner = usageScanner
+        let sessions = manager.support.appendingPathComponent("Claude-3p/local-agent-mode-sessions")
         let history = manager.gatewayHistory()
         // Changed outside Swivel since its last switch: that stretch is no one's.
         let lastGateway = history.last?.gateway.flatMap { id in gateways.first { $0.id == id } }
         let tampered = lastGateway.map { !DesktopGatewayConfig.isLive(baseURL: $0.baseURL, support: manager.support) } ?? false
         let untrustedSince = tampered ? history.last?.at : nil
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let now = Date()
-            let usage = GatewayUsageScanner.attribute(scanner.records(now: now), history: history,
-                                                      untrustedSince: untrustedSince, now: now,
-                                                      dayStart: GatewayUsageScanner.beijingDayStart(now))
+            let usage = GatewayUsageScanner.usage(sessions: sessions, history: history, untrustedSince: untrustedSince)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.scanningGatewayUsage = false
@@ -179,29 +167,29 @@ final class SwivelViewModel: ObservableObject {
         if name == nil {
             sweepRequested = true
             batchQuerying.formUnion(querying)
-            isQueryingUsage = !batchQuerying.isEmpty
         }
-        guard !switching else { completeSweepIfReady(); return false }
+        guard !switching else {
+            if sweepRequested { exportUsage() }
+            return false
+        }
         let usageOffList = manager.usageDisabled()
         let active = manager.activeProfile()
         let profiles = manager.listProfiles()
         let targets: [(name: String, dir: URL)] = (name.map { [$0] } ?? profiles).compactMap { profile in
-            let isOff = usageOffList.contains(profile)
             let isActive = (profile == active)
-            guard profiles.contains(profile), !isOff, !querying.contains(profile),
+            guard profiles.contains(profile), !usageOffList.contains(profile), !querying.contains(profile),
                   records.isDue(QuotaRecordStore.claudeKey(profile)),
                   let dir = isActive ? manager.claudeDir : manager.snapshotClaudeDir(for: profile)
             else { return nil }
             return (profile, dir)
         }
-        guard !targets.isEmpty else { refresh(); completeSweepIfReady(); return false }
+        guard !targets.isEmpty else { refresh(); return false }
 
         let names = targets.map(\.name)
         records.markAttempt(names.map(QuotaRecordStore.claudeKey))
         querying.formUnion(names)
         if name == nil {
             batchQuerying.formUnion(names)
-            isQueryingUsage = true
         }
         usageService.queryLive(accounts: targets) { [weak self] profile, live in
             guard let self = self else { return }
@@ -212,16 +200,14 @@ final class SwivelViewModel: ObservableObject {
             }
             self.querying.remove(profile)
             self.batchQuerying.remove(profile)
-            self.isQueryingUsage = !self.batchQuerying.isEmpty
-            self.accounts = self.accounts.map { row in
-                guard row.name == profile else { return row }
-                var row = row
+            if let index = self.accounts.firstIndex(where: { $0.name == profile }) {
+                let record = self.records.record(QuotaRecordStore.claudeKey(profile))
+                var row = self.accounts[index]
                 row.isQuerying = false
-                row.liveUsage = self.recordedLive(profile)
-                row.usageError = self.records.record(QuotaRecordStore.claudeKey(profile))?.error
-                return row
+                row.liveUsage = self.recordedLive(record)
+                row.usageError = record?.error
+                self.accounts[index] = row
             }
-            self.completeSweepIfReady()
             self.exportUsage()
         }
         refresh()
@@ -258,17 +244,9 @@ final class SwivelViewModel: ObservableObject {
         refresh()
     }
 
-    private func completeSweepIfReady() {
-        guard sweepRequested, querying.isEmpty else { return }
-        sweepRequested = false
-        sweep = UUID().uuidString
-        exportUsage()
-    }
-
     /// An account's stored record, in the shape the row draws.
-    private func recordedLive(_ name: String) -> LiveUsage? {
-        guard let record = records.record(QuotaRecordStore.claudeKey(name)),
-              let fetchedAt = record.fetchedAt else { return nil }
+    private func recordedLive(_ record: QuotaRecord?) -> LiveUsage? {
+        guard let record, let fetchedAt = record.fetchedAt else { return nil }
         let buckets = record.groups?.flatMap(\.buckets) ?? []
         func window(_ name: String) -> LiveUsage.Window? {
             guard let bucket = buckets.first(where: { $0.window == name }),
@@ -301,6 +279,10 @@ final class SwivelViewModel: ObservableObject {
     /// round finishes. Local refreshes never mark a query complete.
     private func exportUsage() {
         guard querying.isEmpty else { return }
+        if sweepRequested {
+            sweep = UUID().uuidString
+            sweepRequested = false
+        }
         let iso = ISO8601DateFormatter()
         func win(_ w: LiveUsage.Window?) -> Any {
             guard let w = w else { return NSNull() }

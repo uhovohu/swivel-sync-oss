@@ -4,11 +4,8 @@ import AppKit
 /// All CPA dimensions use the approved 340-point design as their baseline.
 struct CPAStyle {
     let width: CGFloat
-    var s: CGFloat { width / 340 }
-    func pt(_ value: CGFloat) -> CGFloat { value * s }
-    /// Vertical spacing is tightened as a whole by this factor (user: 整体间距同比例缩小).
-    static let spacingScale: CGFloat = 0.8
-    func vgap(_ value: CGFloat) -> CGFloat { pt(value) * Self.spacingScale }
+    func pt(_ value: CGFloat) -> CGFloat { value * (width / 340) }
+    private func vgap(_ value: CGFloat) -> CGFloat { pt(value) * 0.8 }
     func font(_ size: CGFloat, _ weight: Font.Weight) -> Font {
         .system(size: pt(size), weight: weight)
     }
@@ -31,7 +28,6 @@ struct CPAStyle {
     var labelWidth: CGFloat { pt(30) }
     /// One gap between every column: label, bar, percent, countdown.
     var columnGap: CGFloat { pt(12) }
-    var labelBarGap: CGFloat { columnGap }
     var barHeight: CGFloat { 5 }   // same as the Claude page's gauges
     /// Fixed bar length (≈115 pt at the 280-pt popover); spare width stays at the right.
     var barWidth: CGFloat { pt(140) }
@@ -72,4 +68,16 @@ struct CPAStyle {
     var footerFont: Font { font(13, .bold) }
     var chevronFont: Font { font(10, .semibold) }
     var rowMenuFont: Font { font(11, .semibold) }
+
+    func sectionHeader(_ title: String, count: Int, time: Date?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            Text(title).font(groupFont).foregroundStyle(.secondary).lineLimit(1)
+            Spacer(minLength: 0)
+            Text("\(count) 账号 · " + (time.map { QuotaRecordStore.clock($0) } ?? "—"))
+                .font(groupDetailFont)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.trailing, rightInset)
+        }
+    }
 }

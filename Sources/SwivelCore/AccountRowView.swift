@@ -28,60 +28,33 @@ struct AccountRowView: View {
     }
 
     var body: some View {
-        // Display-only row. Switching quits and relaunches Claude, so it has
-        // to be a deliberate target (`switchButton`), never a click anywhere
-        // in the usage area — a stray click must not blow away a session.
-        // Hover still scopes the row (locates its switch and "…" controls).
-        rowContent
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(rowBackground)
-            )
-            .onHover { hovering = $0 }
-    }
-
-    private var rowBackground: Color {
-        if hovering && !account.isActive {
-            return Color.primary.opacity(0.08)
-        }
-        return .clear
-    }
-
-    private var rowContent: some View {
-        // Outer HStack so the ✓/⇄ marker centers vertically across the whole
-        // row: live mode stacks the name and available usage windows, and
-        // the marker should sit at the row's middle, not pinned to the top
-        // name line. The text lines stack on the left; the marker is a
-        // centered trailing column (HStack defaults to .center alignment).
         // The switch button sits on the name's line, so folding or
         // unfolding the usage lines below never moves the name or the button.
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                primaryLine
-                if collapsed {
-                    EmptyView()
-                } else if let live = account.liveUsage {
-                    // Independent windows, each with its own reset.
-                    windowLine("5h", live.fiveHour)
-                    windowLine("7d", live.sevenDay)
-                    if let fable = live.sevenDayFable {
-                        windowLine("Fable", fable)
-                    }
-                } else if !account.usageOff, let error = account.usageError {
-                    Text("这次没查到").font(style.detailFont).foregroundStyle(.secondary)
-                        .padding(.leading, 17)   // align under name, past swatch
-                        .help(error)
+        VStack(alignment: .leading, spacing: 2) {
+            primaryLine
+            if !collapsed, let live = account.liveUsage {
+                // Independent windows, each with its own reset.
+                windowLine("5h", live.fiveHour)
+                windowLine("7d", live.sevenDay)
+                if let fable = live.sevenDayFable {
+                    windowLine("Fable", fable)
                 }
+            } else if !collapsed, !account.usageOff, let error = account.usageError {
+                Text("这次没查到").font(style.detailFont).foregroundStyle(.secondary)
+                    .padding(.leading, 17)   // align under name, past swatch
+                    .help(error)
             }
         }
         .padding(.vertical, 4)
         .padding(.horizontal, 6)
+        .background(RoundedRectangle(cornerRadius: 6)
+            .fill(hovering && !account.isActive ? Color.primary.opacity(0.08) : .clear))
+        .onHover { hovering = $0 }
     }
 
     /// One window's line in live mode — label, mini gauge, %, and its own
     /// reset. Fixed-width columns so 5h and 7d line up under each other and
     /// across rows. Mirrors how claude.ai's own usage panel lists windows.
-    @ViewBuilder
     private func windowLine(_ label: String, _ w: LiveUsage.Window?) -> some View {
         HStack(spacing: 8) {
             Text(label)
@@ -93,10 +66,6 @@ struct AccountRowView: View {
                 .foregroundStyle(w.map { UsageFormatting.usageColor($0.utilization) } ?? Color(.tertiaryLabelColor))
                 .monospacedDigit()
                 .frame(width: 34, alignment: .trailing)
-            // Just the countdown, no "resets" label: trailing a % in a usage
-            // row, the time already reads as "until reset", and dropping the
-            // word keeps it on one line. lineLimit guards against any wrap
-            // in edge cases.
             Text(w?.resetsAt.map { UsageFormatting.shortResetDelta(to: $0) } ?? "")
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
@@ -139,7 +108,7 @@ struct AccountRowView: View {
 
     private var primaryLine: some View {
         HStack(spacing: 8) {
-            swatch
+            rowColorSwatch(account.colorHex)
 
             Text(account.name)
                 .font(.system(size: 12, weight: account.isActive ? .bold : .regular))
@@ -149,11 +118,9 @@ struct AccountRowView: View {
 
             Spacer(minLength: 8)
 
-            if collapsed {
-                EmptyView()
-            } else if let live = account.liveUsage {
+            if !collapsed, let live = account.liveUsage {
                 liveTrailingCluster(live)
-            } else {
+            } else if !collapsed {
                 Text("无数据")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
@@ -169,11 +136,6 @@ struct AccountRowView: View {
         }
     }
 
-    /// Trailing status/action marker: ✓ for the active account, the switch
-    /// button for every other row. Both occupy the same fixed-width slot,
-    /// vertically centered across the row by `rowContent`'s outer HStack, so
-    /// the marker forms a clean aligned column down the list no matter how
-    /// many usage lines a row carries.
     private var statusActionSlot: some View {
         rowStatusActionSlot(
             isActive: account.isActive,
@@ -183,17 +145,8 @@ struct AccountRowView: View {
         )
     }
 
-    private var swatch: some View {
-        rowColorSwatch(account.colorHex)
-    }
 
-    /// Far-right slot for the "…" management menu, revealed on hover.
-    /// Reserves a fixed width even at rest so showing the menu doesn't shift
-    /// the row's other columns.
-    @ViewBuilder
     private var trailingAccessory: some View {
-        // Swivel Sync: always laid out, only faded in on hover, so showing
-        // the buttons never changes the row's size and the text stays put.
         HStack(spacing: 4) {
             // Live mode: this account's query time and its own refresh
             // button (refresh only — never a switch or a collapse). Both

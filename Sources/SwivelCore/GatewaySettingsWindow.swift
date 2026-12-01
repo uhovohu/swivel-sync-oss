@@ -70,7 +70,6 @@ final class GatewaySettingsModel: ObservableObject {
 
     /// Save a gateway and its key. Editing the one in use rewrites Swivel's
     /// Claude config file too; returns true when that happened.
-    @discardableResult
     func save(_ gateway: Gateway, secret: String) throws -> Bool {
         let previous = manager.gateways().first { $0.id == gateway.id }
         let previousSecret = secrets[gateway.id] ?? (try? secretStore.secret(for: gateway.id))
@@ -198,7 +197,6 @@ private struct GatewayForm: View {
     @State private var isTesting = false
     @State private var message: String?
     /// The current address and key have been tested; `scheme` is what worked.
-    @State private var tested = false
     @State private var scheme: String?
 
     private var url: String { CPAAddress.normalized(draft.baseURL) }
@@ -240,7 +238,7 @@ private struct GatewayForm: View {
         .onChange(of: draft.secret) { _ in clearTest() }
     }
 
-    private func clearTest() { message = nil; tested = false; scheme = nil }
+    private func clearTest() { message = nil; scheme = nil }
 
     private func test() async {
         isTesting = true
@@ -253,12 +251,11 @@ private struct GatewayForm: View {
             scheme = nil
             message = error.localizedDescription
         }
-        tested = true
         isTesting = false
     }
 
     private func save() async {
-        if !tested { await test() }
+        if message == nil { await test() }
         if scheme == nil {
             guard Dialogs.confirm(title: "连接测试没通过，仍然保存？", message: message ?? "", confirmTitle: "仍然保存") else { return }
         }

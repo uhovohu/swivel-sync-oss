@@ -9,12 +9,9 @@ final class SyncSettingsModel: ObservableObject {
         let isActive: Bool
         let dir: URL?
         let note: String
-        /// Whether the account takes part in sync, as `SyncEngine.run` sees
-        /// it. An account whose folder is missing still takes part (and makes
-        /// the sync fail) until the user unticks it.
-        var enabled: Bool
-        /// The user explicitly unticked it (the name is in `syncDisabled`).
-        var userDisabled: Bool = false
+        var userDisabled: Bool
+        // A missing official folder still participates until explicitly unticked.
+        var enabled: Bool { !userDisabled && (dir != nil || !isThirdParty) }
         var id: String { name }
         var isThirdParty: Bool { name == SyncEngine.thirdPartyName }
     }
@@ -45,14 +42,9 @@ final class SyncSettingsModel: ObservableObject {
         // In gateway mode Claude-3p is the side in use, not activeProfile
         // (the official account parked while the gateway is active).
         let active = manager.activeGateway() != nil ? SyncEngine.thirdPartyName : manager.activeProfile()
-        let discovered = SyncEngine.discoverSides(manager: manager)
-        rows = discovered.map { side in
-            let isDisabled = disabled.contains(side.name)
-            let isActive = (side.name == active)
-            // A missing Claude-3p folder never blocks sync, so it shows unticked.
-            let participates = !isDisabled && (side.dir != nil || side.name != SyncEngine.thirdPartyName)
-            return Row(name: side.name, isActive: isActive, dir: side.dir, note: side.note,
-                       enabled: participates, userDisabled: isDisabled)
+        rows = SyncEngine.discoverSides(manager: manager).map { side in
+            Row(name: side.name, isActive: side.name == active, dir: side.dir,
+                note: side.note, userDisabled: disabled.contains(side.name))
         }
         onSwitch = manager.syncOnSwitch
         failAbort = manager.syncFailAbort
@@ -80,14 +72,12 @@ final class SyncSettingsModel: ObservableObject {
         // Only an explicit click reaches here; a missing folder alone never
         // writes syncDisabled.
         guard rows[i].enabled != on else { return }
-        rows[i].enabled = on
         rows[i].userDisabled = !on
 
-        let rowName = rows[i].name
         var disabled = manager.syncDisabledSides()
-        disabled.removeAll { $0 == rowName }
+        disabled.removeAll { $0 == name }
         if !on {
-            disabled.append(rowName)
+            disabled.append(name)
         }
         try? manager.setStateValue("syncDisabled", disabled)
     }
@@ -127,8 +117,8 @@ struct SyncSettingsView: View {
                 .foregroundStyle(.secondary)
 
             VStack(spacing: 0) {
-                ForEach(Array(model.rows.enumerated()), id: \.element.id) { idx, row in
-                    if idx > 0 { Divider() }
+                ForEach(model.rows) { row in
+                    if row.id != model.rows.first?.id { Divider() }
                     accountRow(row)
                 }
             }
@@ -200,22 +190,15 @@ struct SyncSettingsView: View {
                 }
             }
             Spacer()
-            if row.dir != nil {
+            if let dir = row.dir {
                 Text("已找到")
                     .font(.system(size: 11))
                     .foregroundStyle(Color(.systemGreen))
-                    .help(row.dir!.path)
-            } else if row.userDisabled {
-                Text("未找到，已取消勾选")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .help(row.note)
-                Button("选择…") { model.chooseFolder(for: row.name) }
-                    .controlSize(.small)
+                    .help(dir.path)
             } else {
-                Text("未找到")
+                Text(row.userDisabled ? "未找到，已取消勾选" : "未找到")
                     .font(.system(size: 11))
-                    .foregroundStyle(Color(.systemOrange))
+                    .foregroundStyle(row.userDisabled ? Color.secondary : Color(.systemOrange))
                     .help(row.note)
                 Button("选择…") { model.chooseFolder(for: row.name) }
                     .controlSize(.small)
@@ -232,13 +215,12 @@ final class SyncSettingsWindow {
     private var model: SyncSettingsModel?
 
     func show(manager: ProfileManager, onSyncNow: @escaping () -> Void, onRestore: @escaping () -> Void) {
-        if let model {
-            model.reload()
-        } else {
-            model = SyncSettingsModel(manager: manager, onSyncNow: onSyncNow, onRestore: onRestore)
+        model?.reload()
+        managed.show(title: "同步设置") {
+            let model = SyncSettingsModel(manager: manager, onSyncNow: onSyncNow, onRestore: onRestore)
+            self.model = model
+            return SyncSettingsView(model: model)
         }
-        let model = model!
-        managed.show(title: "同步设置") { SyncSettingsView(model: model) }
     }
 
     func close() { managed.close() }

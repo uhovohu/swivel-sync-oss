@@ -25,7 +25,6 @@ struct KeyImportRequest: Codable, Equatable {
         case .quick(let source): return source.name
         }
     }
-
 }
 
 /// The CLI never constructs ProfileManager/CPAStore or saves state/quota files.
@@ -53,7 +52,6 @@ struct KeyImportQueue {
                 if case let .cpa(source) = request.configuration { return source }
                 return nil
             }
-            let apis = state.apiSources ?? []
             let key = secret.trimmingCharacters(in: .whitespacesAndNewlines)
             let configuration: KeyImportRequest.Configuration
             var preserveCPABilling: Bool?
@@ -90,16 +88,26 @@ struct KeyImportQueue {
                     if case let .api(source) = request.configuration { return source }
                     return nil
                 }
-                let existing = (queuedAPIs + apis).first { $0.kind == kind && $0.name == name }
+                let existing = (queuedAPIs + (state.apiSources ?? [])).first { $0.kind == kind && $0.name == name }
                 let refs = cpaUpstream.map { CPABillingRef.upstream($0, on: (cpas + queuedCPAs).map(\.id)) }
                 if kind.supportsCPABilling { preserveCPABilling = refs == nil }
-                if kind == .gemini {
-                    guard existing != nil || balance != nil else { throw KeyImport.UsageError("请提供 --balance。") }
-                    if let balance, !balance.isFinite { throw KeyImport.UsageError("请填写有效的美元余额。") }
-                    // Queue only the supplied fields so omitted settings keep their current values.
+                if kind.usesEnteredBalance {
+                    if kind == .exa {
+                        guard existing != nil || (balance != nil && amount != nil) else {
+                            throw KeyImport.UsageError("新建 Exa 要同时提供 --balance 和 --amount。")
+                        }
+                    } else if existing == nil && balance == nil {
+                        throw KeyImport.UsageError("请提供 --balance。")
+                    }
                     configuration = .api(APISource(id: existing?.id ?? UUID().uuidString, kind: kind, name: name,
+                                                   grantAmount: kind == .exa ? (amount ?? existing?.grantAmount) : nil,
                                                    cpaBilling: refs ?? [], balance: balance,
                                                    balanceSetAt: balance.map { _ in now }, expiresAt: expiresAt))
+                    break
+                }
+                if kind == .parallel {
+                    configuration = .api(APISource(id: existing?.id ?? UUID().uuidString, kind: kind, name: name,
+                                                   expiresAt: expiresAt))
                     break
                 }
                 guard existing != nil || !key.isEmpty else { throw KeyImport.UsageError("请填写密钥。") }
@@ -139,9 +147,6 @@ struct KeyImportQueue {
                     // Deterministically bad request (e.g. a stale CPA reference) —
                     // it will never succeed, so drop it and keep draining the rest.
                     NSLog("KeyImportQueue: dropping unprocessable request for \(request.sourceID)")
-                    requests.removeFirst()
-                    try write(requests)
-                    continue
                 }
                 requests.removeFirst()
                 try write(requests)

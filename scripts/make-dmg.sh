@@ -4,15 +4,7 @@
 #
 #   scripts/make-dmg.sh <App.app> <output.dmg> <VolumeName>
 #
-# The layout lives in the volume's .DS_Store, which normally only Finder can
-# write — and driving Finder needs Automation permission plus a real desktop
-# session, which headless CI runners don't have.
-#
-# So the layout is baked ONCE into a committed template
-# (Resources/dmg/dmg-DS_Store) and copied in on every build. That makes the
-# output deterministic and identical locally and in CI, rather than styled on
-# a developer's Mac and plain from a runner.
-#
+# The committed .DS_Store template reproduces the Finder layout in headless CI.
 # To change the layout, re-record the template:
 #     RESTYLE=1 scripts/make-dmg.sh <App.app> <out.dmg> Swivel
 # which drives Finder once and writes the result back over the template.
@@ -29,8 +21,9 @@ DS_TEMPLATE="$REPO_ROOT/Resources/dmg/dmg-DS_Store"
 WORK="$(mktemp -d)"; RW="$WORK/rw.dmg"
 # Detach too: a failure between attach and detach would otherwise leave
 # /Volumes/$VOL mounted and confuse the next run.
+MOUNT="/Volumes/$VOL"
 cleanup() {
-    hdiutil detach "/Volumes/$VOL" -quiet 2>/dev/null || true
+    hdiutil detach "$MOUNT" -quiet 2>/dev/null || true
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -52,7 +45,6 @@ SIZE_KB=$(( $(du -sk "$STAGE" | awk '{print $1}') + 20000 ))
 hdiutil create -srcfolder "$STAGE" -volname "$VOL" -fs HFS+ \
     -format UDRW -size "${SIZE_KB}k" "$RW" >/dev/null
 
-MOUNT="/Volumes/$VOL"
 hdiutil detach "$MOUNT" -quiet 2>/dev/null || true
 hdiutil attach "$RW" -noautoopen -quiet
 sync
@@ -121,9 +113,9 @@ fi
 # Belt-and-braces hiding: dotfiles are hidden by default, but anyone with
 # `AppleShowAllFiles` on would otherwise see .background / .fseventsd sitting
 # in the install window. The invisible bit hides them regardless.
-SetFile -a V "$MOUNT/.background" 2>/dev/null || true
-SetFile -a V "$MOUNT/.fseventsd" 2>/dev/null || true
-SetFile -a V "$MOUNT/.VolumeIcon.icns" 2>/dev/null || true
+for item in .background .fseventsd .VolumeIcon.icns; do
+    SetFile -a V "$MOUNT/$item" 2>/dev/null || true
+done
 rm -rf "$MOUNT/.Trashes" 2>/dev/null || true
 
 chmod -Rf go-w "$MOUNT" 2>/dev/null || true

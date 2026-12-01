@@ -1,25 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// Owns the status item's click handling and the translucent NSPopover
-/// that replaced the old NSMenu. AppDelegate keeps creating the
-/// `NSStatusItem` itself (the custom-drawn icon, pulse animation, and
-/// switching-feedback code all live there); this controller takes over
-/// the button's target/action.
-///
-/// Left-click toggles the SwiftUI popover. Right-click opens a minimal
-/// fallback NSMenu (About / Quit) — muscle memory for menu-bar users,
-/// and a guaranteed Quit path even if SwiftUI rendering ever misbehaves.
+/// Left-click toggles the popover. Right-click opens the About / Quit menu.
 final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let popover = NSPopover()
     private let fallbackMenu: NSMenu
 
-    /// Watches for clicks in OTHER apps while the popover is open.
-    /// `.transient` alone can't dismiss on those: Swivel is an accessory
-    /// app that never activates, so a click elsewhere produces no
-    /// deactivation signal for the popover to react to. A global monitor
-    /// sees the click regardless of which app receives it.
+    // Accessory apps do not always deactivate when another app receives a click.
     private var clickOutsideMonitor: Any?
 
     /// Behind-window glass installed under the popover's content. SwiftUI
@@ -34,9 +22,6 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         return v
     }()
 
-    /// Fired just before the popover appears — AppDelegate refreshes the
-    /// view model and nudges the status checker here, the same job
-    /// `menuWillOpen` did for the old menu.
     var onWillShow: (() -> Void)?
 
     init(
@@ -67,15 +52,8 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
     }
 
-    /// Close the popover if it's showing. Safe to call unconditionally —
-    /// every UIActions intent runs through this before presenting a
-    /// modal NSAlert (a transient popover would lose key status to the
-    /// alert and dismiss mid-interaction anyway, taking the alert's
-    /// anchor with it).
     func closePopover() {
-        if popover.isShown {
-            popover.performClose(nil)
-        }
+        popover.performClose(nil)
     }
 
     @objc private func statusButtonClicked(_ sender: NSStatusBarButton) {
@@ -84,7 +62,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             return
         }
         if popover.isShown {
-            popover.performClose(sender)
+            closePopover()
         } else {
             onWillShow?()
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
@@ -112,7 +90,10 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     func popoverDidClose(_ notification: Notification) {
         // Single teardown point — covers click-outside, performClose
         // from UIActions, the toggle path, and escape.
-        removeClickOutsideMonitor()
+        if let monitor = clickOutsideMonitor {
+            NSEvent.removeMonitor(monitor)
+            clickOutsideMonitor = nil
+        }
     }
 
     /// Slide the behind-window material between the popover frame's own
@@ -136,13 +117,6 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
             self?.closePopover()
-        }
-    }
-
-    private func removeClickOutsideMonitor() {
-        if let monitor = clickOutsideMonitor {
-            NSEvent.removeMonitor(monitor)
-            clickOutsideMonitor = nil
         }
     }
 

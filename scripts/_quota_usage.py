@@ -13,8 +13,8 @@ ROOT = Path.home() / "Library/Application Support/Swivel"
 APP = "Swivel Sync.app/Contents/MacOS/Swivel"
 SERVICES = {"codex": "Codex", "antigravity": "Antigravity", "gemini-web2api": "Gemini Web", "claude": "Claude", "xai": "xAI", "quick": "Quick"}
 API_SERVICES = {"ollama": "Ollama", "openAI": "OpenAI", "claudeGrant": "Claude", "deepseek": "DeepSeek", "gemini": "Gemini",
-                "opencode": "OpenCode Go"}
-WINDOWS = {"five_hour": "5h", "weekly": "7d", "seven_day": "7d", "seven_day_fable": "Fable"}
+                "exa": "Exa", "parallel": "Parallel", "opencode": "OpenCode Go"}
+WINDOWS = {"five_hour": "5h", "weekly": "7d", "seven_day": "7d", "seven_day_fable": "Fable", "monthly": "M"}
 RANKS = {"five_hour": 0, "weekly": 1, "seven_day": 1, "seven_day_fable": 2}
 
 
@@ -72,19 +72,17 @@ def ago(value, now, minutes_only=False):
     return f"{int(seconds // 3600)} 小时前"
 
 
-def pad(value, width):
+def pad(value, columns):
     value = clean(value)
-    length = sum(2 if unicodedata.east_asian_width(c) in "WF" else 0 if unicodedata.combining(c) else 1 for c in value)
-    return value + " " * max(0, width - length)
+    return value + " " * (columns - width(value))
 
 
 def width(value):
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 0 if unicodedata.combining(c) else 1 for c in clean(value))
 
 
-def configuration(path, field):
+def configuration(state, field):
     # Only project display metadata; never inspect URLs, grants or credentials.
-    state = load(path) or {}
     keys = ("id", "name")
     if field in ("localLogins", "apiSources"):
         keys += ("kind",)
@@ -95,30 +93,27 @@ def configuration(path, field):
 
 
 def sweep(data, kind):
-    return (data or {}).get("sweep") if kind == "claude" else ((data or {}).get("sweeps") or {}).get(kind)
+    data = data or {}
+    return data.get("sweep") if kind == "claude" else (data.get("sweeps") or {}).get(kind)
 
 
 def refresh(path, kind, old, timeout):
-    try:
-        running = subprocess.run(["pgrep", "-f", APP], stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL).returncode == 0
-    except OSError:
-        running = False
-    if not running:
+    def succeeds(command):
+        try:
+            return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        except OSError:
+            return False
+
+    if not succeeds(["pgrep", "-f", APP]):
         return old, "（Swivel Sync 没开，显示的是上次的数据）"
     previous = sweep(old, kind)
     notification = "com.uhovohu.swivel-sync.refresh" + ("" if kind == "claude" else "-" + kind)
-    try:
-        sent = subprocess.run(["notifyutil", "-p", notification],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-    except OSError:
-        sent = False
-    if sent:
+    if succeeds(["notifyutil", "-p", notification]):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             time.sleep(0.3)
             data = load(path)
-            if data is not None and sweep(data, kind) not in (None, "", previous):
+            if sweep(data, kind) not in (None, "", previous):
                 return data, None
     latest = load(path)
     return (latest if kind == "claude" else latest or old), "（刷新超时，显示的是上次的数据）"
@@ -201,10 +196,10 @@ def subscription_output(data, sources, now, kind, quick_sources=()):
         ranks = {}
         for index, account in enumerate(account_list.get("accountOrder") or []):
             ranks.setdefault(account, index)
-        entries = sorted(enumerate(entries), key=lambda pair: (ranks.get(pair[1]["id"], math.inf), pair[0]))
+        entries = sorted(entries, key=lambda entry: ranks.get(entry["id"], math.inf))
         if not entries:
             print("  没有账号" if account_list.get("accounts") is not None else "  尚未查询")
-        for _, entry in entries:
+        for entry in entries:
             account_id = entry["id"]
             key = f"local/{account_id}" if local else f"{source_kind}/{identifier}/{account_id}"
             record = records.get(key, {})
@@ -232,7 +227,7 @@ def subscription_output(data, sources, now, kind, quick_sources=()):
             print_quota_rows(rows)
             if kind == "codex" and record.get("resetCredits") is not None:
                 print(f"    可主动重置：{clean(record['resetCredits'])} 次")
-            if kind == "xai" and record.get("fetchedAt") and all(not g.get("buckets") for g in record.get("groups") or []):
+            if kind == "xai" and record.get("fetchedAt") and not rows:
                 print("    7d  本周还没用过")
             for cooldown in record.get("cooldowns") or []:
                 date = parse(cooldown.get("until"))
@@ -244,6 +239,15 @@ def subscription_output(data, sources, now, kind, quick_sources=()):
 
 def number(value):
     return f"{value:.0f}" if value == round(value) else f"{value:.2f}"
+
+
+def api_amount(balance, allowance, currency):
+    amount = "—"
+    if isinstance(balance, (int, float)) and math.isfinite(balance):
+        amount = currency + number(balance)
+        if isinstance(allowance, (int, float)) and math.isfinite(allowance):
+            amount += " / " + currency + number(allowance)
+    return amount
 
 
 def opencode_output(accounts, records, now):
@@ -284,8 +288,7 @@ def api_output(data, sources, now):
     if isinstance(service_order, list):
         ordered_groups = {kind: groups[kind] for kind in service_order
                           if isinstance(kind, str) and kind in groups}
-        ordered_groups.update((kind, accounts) for kind, accounts in groups.items()
-                              if kind not in ordered_groups)
+        ordered_groups.update(groups)
         groups = ordered_groups
     print("API 余额")
     if not groups:
@@ -297,24 +300,25 @@ def api_output(data, sources, now):
         for source in accounts:
             record = records.get("api/" + source["id"], {})
             name = clean(source.get("name") or (service if kind else source["id"]))
-            balance = record.get("balance")
+            age = ago(record.get("fetchedAt"), now)
+            error = record.get("error")
+            if kind == "exa":
+                rows.append((name, api_amount(record.get("balance"), record.get("allowance"), "$"),
+                             until(record.get("expiresAt"), now), age, error, ""))
+                rows.append(("", api_amount(record.get("permanentBalance"), None, "$"),
+                             "—", age, error, ""))
+                continue
             currency = "¥" if kind == "deepseek" else "$"
-            amount = "—"
-            if isinstance(balance, (int, float)) and math.isfinite(balance):
-                amount = currency + number(balance)
-                allowance = record.get("allowance")
-                if isinstance(allowance, (int, float)) and math.isfinite(allowance):
-                    amount += " / " + currency + number(allowance)
+            amount = api_amount(record.get("balance"), record.get("allowance"), currency)
             cost = record.get("cpaTodayCost")
             estimate = (f"（含今天 CPA 估算 ${cost:.2f}）"
                         if type(cost) in (int, float) and math.isfinite(cost) and cost > 0 else "")
-            if kind == "gemini":
+            if kind in ("gemini", "parallel"):
                 date = parse(source.get("expiresAt"))
                 expiry = until((date + timedelta(days=1)).isoformat(), now) if date else "—"
             else:
                 expiry = until(record.get("expiresAt"), now)
-            rows.append((name, amount, expiry,
-                         ago(record.get("fetchedAt"), now), record.get("error"), estimate))
+            rows.append((name, amount, expiry, age, error, estimate))
         name_width = max(width(row[0]) for row in rows)
         amount_width = max(width(row[1]) for row in rows)
         expiry_width = max(width(row[2]) for row in rows)
@@ -353,15 +357,16 @@ def main(kind):
     else:
         data, note = refresh(records_path, kind, data, 30 if kind == "api" else 60)
     # Checked after the refresh so a first run can still ask the app to fetch.
-    if data is None and kind != "local" and not (kind == "cpa" and configuration(state_path, "quickSources")):
+    state = load(state_path) or {}
+    quick_sources = configuration(state, "quickSources") if kind == "cpa" else []
+    if data is None and kind != "local" and not quick_sources:
         sys.exit("还没有额度数据：先打开 Swivel Sync 并点一次刷新。")
     now = now or datetime.now(timezone.utc)
     fields = {"local": "localLogins", "cpa": "cpaSources", "api": "apiSources"}
-    sources = configuration(state_path, fields[kind])
+    sources = configuration(state, fields[kind])
     if kind == "api":
         api_output(data or {}, sources, now)
     else:
-        quick_sources = configuration(state_path, "quickSources") if kind == "cpa" else []
         subscription_output(data or {}, sources, now, kind, quick_sources)
     if note:
         print(note)

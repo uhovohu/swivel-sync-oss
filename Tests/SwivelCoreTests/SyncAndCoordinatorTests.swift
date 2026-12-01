@@ -91,6 +91,19 @@ struct SyncAndCoordinatorTests {
         }
     }
 
+    /// Saves two live profiles ("Alpha", "Beta") under `home`, leaving Beta as the live state.
+    private func saveTwoProfiles(in home: URL, manager: ProfileManager) throws {
+        let fm = FileManager.default
+        let liveDir = home.appendingPathComponent("Library/Application Support/Claude")
+        try fm.createDirectory(at: liveDir, withIntermediateDirectories: true)
+
+        try "a".write(to: liveDir.appendingPathComponent("Cookies"), atomically: true, encoding: .utf8)
+        try manager.saveCurrent(as: "Alpha")
+
+        try "b".write(to: liveDir.appendingPathComponent("Cookies"), atomically: true, encoding: .utf8)
+        try manager.saveCurrent(as: "Beta")
+    }
+
     @Test func syncEngineUsesInjectedHomeAndCreatesBackup() throws {
         let home = makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -298,11 +311,10 @@ struct SyncAndCoordinatorTests {
         #expect(mgr.syncDisabledSides() == ["MissingYet"])
 
         // A missing Claude-3p folder never blocks sync and stays unticked, not "user unticked".
-        let thirdParty = reopened.rows.first { $0.isThirdParty }
-        if let thirdParty = thirdParty, thirdParty.dir == nil {
-            #expect(thirdParty.enabled == false)
-            #expect(thirdParty.userDisabled == false)
-        }
+        let thirdParty = try #require(reopened.rows.first { $0.isThirdParty })
+        #expect(thirdParty.dir == nil)
+        #expect(thirdParty.enabled == false)
+        #expect(thirdParty.userDisabled == false)
     }
 
     @Test @MainActor func syncAndSwitchShareBusyStateWithoutQueueingOrPrematureCleanup() async throws {
@@ -390,7 +402,7 @@ struct SyncAndCoordinatorTests {
         let wait1 = await awaitSemaphore(enteredOp)
         #expect(wait1 == .success)
 
-        // R10: While busy, an ordinary status-bar refresh preserves progress image & tooltip.
+        // While busy, an ordinary status-bar refresh preserves progress image & tooltip.
         let syncTooltip = statusButton.toolTip
         AppDelegate.applyIdleStatusBarState(
             to: statusButton,
@@ -577,7 +589,6 @@ struct SyncAndCoordinatorTests {
     @Test @MainActor func coordinatorPreflightCancelAndFailureRecovery() async throws {
         let home = makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let fm = FileManager.default
 
         let shouldQuitSucceed = SyncTestBox(false)
         let keyResult = SyncTestBox<Result<String, Error>>(.success("key-ok"))
@@ -595,13 +606,7 @@ struct SyncAndCoordinatorTests {
             claudeApp: hooks
         )
         try mgr.setStateValue("syncOnSwitch", false)
-
-        let liveDir = home.appendingPathComponent("Library/Application Support/Claude")
-        try fm.createDirectory(at: liveDir, withIntermediateDirectories: true)
-        try "a".write(to: liveDir.appendingPathComponent("Cookies"), atomically: true, encoding: .utf8)
-        try mgr.saveCurrent(as: "Alpha")
-        try "b".write(to: liveDir.appendingPathComponent("Cookies"), atomically: true, encoding: .utf8)
-        try mgr.saveCurrent(as: "Beta")
+        try saveTwoProfiles(in: home, manager: mgr)
 
         let coordinator = SwitchCoordinator(manager: mgr)
 

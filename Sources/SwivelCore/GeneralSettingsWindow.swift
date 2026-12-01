@@ -18,12 +18,10 @@ final class GeneralSettingsModel: ObservableObject {
         iconStyle = MenuBarIconStyle.current
     }
 
-    /// Flip the login item state; restores the toggle to the real state and
-    /// alerts on failure, same message as the old gear-menu handler.
     func toggleLoginItem() {
         let (enabled, err) = LoginItemManager.toggle()
         loginItemEnabled = enabled
-        if let err = err {
+        if let err {
             Dialogs.alert(
                 "开机启动设置失败",
                 style: .warning,
@@ -63,7 +61,7 @@ private struct GeneralSettingsView: View {
                 Spacer()
                 Picker("", selection: Binding(
                     get: { model.iconStyle },
-                    set: { model.setIconStyle($0) }
+                    set: model.setIconStyle
                 )) {
                     ForEach(MenuBarIconStyle.allCases, id: \.self) { style in
                         iconLabel(style).tag(style)
@@ -96,12 +94,11 @@ final class GeneralSettingsWindow {
     private var model: GeneralSettingsModel?
 
     func show(onIconChange: @escaping () -> Void) {
-        if let model {
-            model.reload()
-        } else {
-            model = GeneralSettingsModel(onIconChange: onIconChange)
+        model?.reload()
+        managed.show(title: "通用设置") {
+            let model = GeneralSettingsModel(onIconChange: onIconChange)
+            self.model = model
+            return GeneralSettingsView(model: model)
         }
-        let model = model!
-        managed.show(title: "通用设置") { GeneralSettingsView(model: model) }
     }
 }

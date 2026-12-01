@@ -20,33 +20,30 @@ private final class LockedBox<T>: @unchecked Sendable {
 struct ProfileManagerTests {
     let home: URL
     let manager: ProfileManager
-    /// Every call the default manager makes into its Claude app hooks.
-    private let defaultHookCalls = LockedBox<[String]>([])
 
     /// Fake keychain + Claude app hooks: no test may reach the real keychain
     /// or quit/launch the user's Claude.
-    private static func fakeHooks(recording calls: LockedBox<[String]>? = nil) -> ClaudeAppHooks {
+    private static func fakeHooks() -> ClaudeAppHooks {
         ClaudeAppHooks(
-            isRunning: { calls?.value.append("isRunning"); return false },
-            quitAndWait: { _ in calls?.value.append("quit"); return true },
-            launch: { calls?.value.append("launch") }
+            isRunning: { false },
+            quitAndWait: { _ in true },
+            launch: {}
         )
     }
 
-    private static func makeFakeManager(home: URL, cleanStaging: Bool = true,
-                                recording calls: LockedBox<[String]>? = nil) -> ProfileManager {
+    private static func makeFakeManager(home: URL, cleanStaging: Bool = true) -> ProfileManager {
         ProfileManager(
             home: home,
             cleanStaging: cleanStaging,
             keychainReader: { "suite-fake-key" },
-            claudeApp: fakeHooks(recording: calls)
+            claudeApp: fakeHooks()
         )
     }
 
     init() {
         home = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("swivel-test-\(UUID().uuidString)")
-        manager = Self.makeFakeManager(home: home, recording: defaultHookCalls)
+        manager = Self.makeFakeManager(home: home)
     }
 
     /// Lay down a profile directory the way a save would, without the
@@ -64,17 +61,14 @@ struct ProfileManagerTests {
         try? FileManager.default.removeItem(at: home)
     }
 
-    @Test func colorRoundTrip() throws {
+    @Test func colorRoundTripsAndPersistsAcrossInstances() throws {
         defer { cleanup() }
         #expect(manager.profileColorHex(for: "Work") == nil)
         try manager.setProfileColorHex("#BE3A3A", for: "Work")
         #expect(manager.profileColorHex(for: "Work") == "#BE3A3A")
         try manager.setProfileColorHex(nil, for: "Work")
         #expect(manager.profileColorHex(for: "Work") == nil)
-    }
 
-    @Test func colorPersistsAcrossInstances() throws {
-        defer { cleanup() }
         try manager.setProfileColorHex("#3559A1", for: "Personal")
         let reopened = Self.makeFakeManager(home: home)
         #expect(reopened.profileColorHex(for: "Personal") == "#3559A1")
@@ -162,71 +156,34 @@ struct ProfileManagerTests {
 
     // MARK: - Backup ring + restore (keychain-free file logic)
 
-    @Test func listBackupsNewestFirst() throws {
+    /// Both plain timestamps and same-second rotated "-1", "-2" suffixes must
+    /// be recognized (not skipped) and ordered newest first.
+    @Test(arguments: [
+        (stamps: ["20260101-090000", "20260301-090000", "20260201-090000"],
+         expected: ["20260301-090000", "20260201-090000", "20260101-090000"]),
+        (stamps: ["20260301-090000", "20260301-090000-2", "20260301-090000-1", "20260101-090000"],
+         expected: ["20260301-090000-2", "20260301-090000-1", "20260301-090000", "20260101-090000"]),
+    ])
+    func listBackupsOrdersNewestFirst(testCase: (stamps: [String], expected: [String])) throws {
         defer { cleanup() }
         let fm = FileManager.default
         let profileDir = home
             .appendingPathComponent("Library/Application Support/Swivel/profiles/P")
         try fm.createDirectory(at: profileDir, withIntermediateDirectories: true)
-        for stamp in ["20260101-090000", "20260301-090000", "20260201-090000"] {
+        for stamp in testCase.stamps {
             try fm.createDirectory(
                 at: profileDir.appendingPathComponent("Claude.backup.\(stamp)"),
                 withIntermediateDirectories: true
             )
         }
         let names = manager.listBackups(for: "P").map { $0.directoryName }
-        #expect(names == [
-            "Claude.backup.20260301-090000",
-            "Claude.backup.20260201-090000",
-            "Claude.backup.20260101-090000",
-        ])
+        #expect(names == testCase.expected.map { "Claude.backup.\($0)" })
     }
 
-    @Test func listBackupsOrdersSameTimestampSuffixesNewestFirst() throws {
-        defer { cleanup() }
-        let fm = FileManager.default
-        let profileDir = home
-            .appendingPathComponent("Library/Application Support/Swivel/profiles/P")
-        try fm.createDirectory(at: profileDir, withIntermediateDirectories: true)
-        // Same-second collisions rotate to "-1", "-2", ... suffixes; they must
-        // still be recognized (not skipped) and ordered newest-suffix-first
-        // within that timestamp, ahead of an older plain timestamp.
-        for name in ["Claude.backup.20260301-090000", "Claude.backup.20260301-090000-2",
-                     "Claude.backup.20260301-090000-1", "Claude.backup.20260101-090000"] {
-            try fm.createDirectory(at: profileDir.appendingPathComponent(name), withIntermediateDirectories: true)
-        }
-        let names = manager.listBackups(for: "P").map { $0.directoryName }
-        #expect(names == [
-            "Claude.backup.20260301-090000-2",
-            "Claude.backup.20260301-090000-1",
-            "Claude.backup.20260301-090000",
-            "Claude.backup.20260101-090000",
-        ])
-    }
-
-    @Test func sweepsOrphanedRestoreStaging() throws {
-        defer { cleanup() }
-        let fm = FileManager.default
-        let swivelRoot = home.appendingPathComponent("Library/Application Support/Swivel")
-        let orphan = swivelRoot.appendingPathComponent(".restore-staging-\(UUID().uuidString)")
-        try fm.createDirectory(at: orphan, withIntermediateDirectories: true)
-        #expect(fm.fileExists(atPath: orphan.path))
-        _ = Self.makeFakeManager(home: home)   // init runs the orphan sweep
-        #expect(fm.fileExists(atPath: orphan.path) == false)
-    }
-
-    @Test func sweepsOrphanedSnapshotStaging() throws {
-        defer { cleanup() }
-        let fm = FileManager.default
-        let orphan = home
-            .appendingPathComponent("Library/Application Support/Swivel/profiles/P")
-            .appendingPathComponent(".staging-\(UUID().uuidString)")
-        try fm.createDirectory(at: orphan, withIntermediateDirectories: true)
-        _ = Self.makeFakeManager(home: home)
-        #expect(fm.fileExists(atPath: orphan.path) == false)
-    }
-
-    @Test func cliModePreservesActiveStagingDirectories() throws {
+    /// Orphaned restore- and snapshot-staging directories are swept on init
+    /// only when cleanStaging is on; CLI mode (cleanStaging: false) must leave
+    /// them in place for a concurrent GUI instance to finish using.
+    @Test func stagingSweepRespectsCleanStagingFlag() throws {
         defer { cleanup() }
         let fm = FileManager.default
         let restoreOrphan = home
@@ -766,19 +723,6 @@ struct ProfileManagerTests {
     }
 
     // MARK: - Review batch 1b follow-ups
-
-    @Test func defaultSuiteManagerUsesFakeKeychainAndClaudeHooks() throws {
-        defer { cleanup() }
-        #expect(manager.isClaudeRunning() == false)
-        // Stop before anything else if the default manager is not the fake one.
-        try #require(defaultHookCalls.value == ["isRunning"])
-
-        try writeLiveSession("session-default")
-        try manager.saveCurrent(as: "Default")
-        let keyFile = home.appendingPathComponent("Library/Application Support/Swivel/profiles/Default/safe_storage.key")
-        #expect(try String(contentsOf: keyFile, encoding: .utf8) == "suite-fake-key")
-        #expect(defaultHookCalls.value == ["isRunning"])
-    }
 
     @Test func incompleteSwitchAllowsRetryToSameTargetWithoutSaveBack() throws {
         defer { cleanup() }

@@ -4,22 +4,6 @@ import CoreFoundation
 import os.log
 
 /// Live rate-limit utilization for one account, fetched from claude.ai.
-///
-/// Queried only by an explicit refresh or a `claude-usage` notification;
-/// the per-account usage setting and refresh interval are enforced by the
-/// view model.
-///
-/// Mechanism (the same data the claude.ai web app shows on its usage page):
-///   1. Read the account's `sessionKey` + `lastActiveOrg` cookies from the
-///      profile's Chromium cookie store.
-///   2. Decrypt them with the device-local "Claude Safe Storage" key (the
-///      same key Swivel already reads to swap cookies on a switch).
-///   3. `GET /api/organizations/<org>/usage` with that cookie.
-///
-/// Read-only, the user's own session, the user's own account — the network
-/// equivalent of opening claude.ai in a browser. Nothing is written, and the
-/// decrypted cookie never leaves the process except as the `Cookie` header on
-/// that one request to claude.ai.
 struct LiveUsage {
     struct Window {
         let utilization: Double    // 0.0–1.0
@@ -105,22 +89,6 @@ final class LiveUsageClient {
         }
     }
 
-    /// `extra_usage` ships inside the usage payload — no extra request.
-    /// True only when overage is actively being drawn *right now*.
-    ///
-    /// Two fields have already proven misleading here:
-    ///   - `is_enabled` means overage is merely *available* on the plan, not
-    ///     in use. Keying on it lit the chip for every enabled account.
-    ///   - `used_credits` appears to be cumulative, so any historical overage
-    ///     would pin the chip on permanently.
-    /// Current utilization of the extra-usage bucket is the only field that
-    /// tracks "kicking in", so it's the sole signal.
-    private func overageActive(_ any: Any?) -> Bool {
-        guard let d = any as? [String: Any] else { return false }
-        guard let u = numeric(d["utilization"]) else { return false }
-        return u > 0
-    }
-
     /// Coerce a JSON number (Double or Int; `NSNull`/missing → nil).
     private func numeric(_ any: Any?) -> Double? {
         guard let n = any as? NSNumber,
@@ -137,9 +105,11 @@ final class LiveUsageClient {
                   $0 == "five_hour" || $0 == "seven_day" || $0.hasPrefix("seven_day_")
                       || $0 == "limits" || $0 == "extra_usage"
               }) else { return .failure(.invalidResponse) }
+        // Only current utilization indicates active overage, not plan eligibility or cumulative spend.
+        let extraUsage = json["extra_usage"] as? [String: Any]
         return .success(LiveUsage(
             fiveHour: window(json["five_hour"]), sevenDay: window(json["seven_day"]),
-            sevenDayFable: selectFable(json), overageActive: overageActive(json["extra_usage"]),
+            sevenDayFable: selectFable(json), overageActive: (numeric(extraUsage?["utilization"]) ?? 0) > 0,
             fetchedAt: Date()))
     }
 
@@ -158,27 +128,18 @@ final class LiveUsageClient {
     private func selectFable(_ json: [String: Any]) -> LiveUsage.Window? {
         if let limits = json["limits"] as? [Any] {
             for case let item as [String: Any] in limits where isFableLimit(item) {
-                let percent = item["percent"]
-                if let pct = numeric(percent) {
-                    let reset = (item["resets_at"] as? String).flatMap { parseISO($0) }
-                    return LiveUsage.Window(utilization: max(0, min(1, pct / 100)), resetsAt: reset)
-                }
+                if let found = window(item, percentKey: "percent") { return found }
             }
         }
         for key in Self.legacyFableKeys {
-            guard let value = json[key], !(value is NSNull) else { continue }
-            if let found = window(value) { return found }
+            if let found = window(json[key]) { return found }
         }
         return nil
     }
 
-    private func window(_ any: Any?) -> LiveUsage.Window? {
-        guard let dict = any as? [String: Any] else { return nil }
-        // The endpoint reports utilization as a PERCENTAGE (0–100), e.g.
-        // 48.0 for 48%. Store it as a 0–1 fraction for the gauges.
-        guard let rawUtil = numeric(dict["utilization"]) else { return nil }
-        var reset: Date?
-        if let s = dict["resets_at"] as? String { reset = parseISO(s) }
+    private func window(_ any: Any?, percentKey: String = "utilization") -> LiveUsage.Window? {
+        guard let dict = any as? [String: Any], let rawUtil = numeric(dict[percentKey]) else { return nil }
+        let reset = (dict["resets_at"] as? String).flatMap(parseISO)
         return LiveUsage.Window(utilization: max(0, min(1, rawUtil / 100)), resetsAt: reset)
     }
 

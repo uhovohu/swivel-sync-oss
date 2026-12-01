@@ -42,7 +42,9 @@ struct APIPageView: View {
 
     private func subscriptionSection(sources: [APISource], results: [String: APIBalance]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            sectionHeader("API 订阅", count: sources.count, time: sources.compactMap { store.apiQueryTime(id: $0.id) }.min())
+            style.sectionHeader("API 订阅", count: sources.count, time: sources.compactMap { store.apiQueryTime(id: $0.id) }.min())
+                .padding(.top, style.groupTop)
+                .padding(.bottom, style.groupAccountsGap)
 
             VStack(alignment: .leading, spacing: style.accountGap) {
                 ForEach(sources) { source in
@@ -74,24 +76,11 @@ struct APIPageView: View {
         try? store.moveAPI(id: id, offset: indices[from + offset] - indices[from])
     }
 
-    /// Like a CPA group title: "N 账号 · HH:mm".
-    private func sectionHeader(_ title: String, count: Int, time: Date?) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            Text(title).font(style.groupFont).foregroundStyle(.secondary).lineLimit(1)
-            Spacer(minLength: 0)
-            Text("\(count) 账号 · " + (time.map { QuotaRecordStore.clock($0) } ?? "—"))
-                .font(style.groupDetailFont)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .padding(.trailing, style.rightInset)
-        }
-        .padding(.top, style.groupTop)
-        .padding(.bottom, style.groupAccountsGap)
-    }
-
     private func balanceSection(groups: [APIServiceGroup], results: [String: APIBalance]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            sectionHeader("API 余额", count: groups.reduce(0) { $0 + $1.sources.count }, time: store.oldestAPIQueryTime)
+            style.sectionHeader("API 余额", count: groups.reduce(0) { $0 + $1.sources.count }, time: store.oldestAPIQueryTime)
+                .padding(.top, style.groupTop)
+                .padding(.bottom, style.groupAccountsGap)
 
             VStack(alignment: .leading, spacing: style.accountGap) {
                 ForEach(groups) { group in
@@ -166,6 +155,10 @@ private struct APIServiceView: View {
             if !collapsed {
                 ForEach(group.sources) { source in
                     APIBalanceRow(source: source, serviceName: group.name, result: results[source.id], style: style)
+                    if source.kind == .exa {
+                        APIBalanceRow(source: source, serviceName: group.name, result: results[source.id],
+                                      style: style, permanent: true)
+                    }
                 }
             }
         }
@@ -197,6 +190,7 @@ private struct APIBalanceRow: View {
     let serviceName: String
     let result: APIBalance?
     let style: CPAStyle
+    var permanent: Bool = false
     @State private var hovering = false
 
     var body: some View {
@@ -204,7 +198,7 @@ private struct APIBalanceRow: View {
         let showsCost = hovering && cost != nil
         HStack(spacing: 0) {
             HStack(spacing: style.columnGap) {
-                Text(source.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? serviceName : source.name)
+                Text(rowName)
                     .font(style.detailFont)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -242,16 +236,28 @@ private struct APIBalanceRow: View {
         .onHover { hovering = $0 }
     }
 
+    private var rowName: String {
+        if permanent { return "" }
+        return source.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? serviceName : source.name
+    }
+
     private var cpaCost: Double? {
         result?.error == nil ? result?.cpaCost : nil
     }
 
     private var expiry: String {
-        if let date = source.kind == .gemini ? source.expiryEnd : result?.expiresAt { return UsageFormatting.shortResetDelta(to: date) }
+        if permanent { return "" }
+        if let date = source.kind.usesEnteredExpiry ? source.expiryEnd : result?.expiresAt { return UsageFormatting.shortResetDelta(to: date) }
         return source.kind == .deepseek && result?.allowance == nil ? "" : "/"
     }
 
     private var amount: Text {
+        if permanent {
+            guard result?.error == nil, let permanent = result?.permanentBalance else {
+                return Text("—").foregroundColor(.primary)
+            }
+            return Text("$" + number(permanent)).foregroundColor(.primary)
+        }
         guard result?.error == nil, let balance = result?.balance else {
             return Text("—").foregroundColor(.primary)
         }

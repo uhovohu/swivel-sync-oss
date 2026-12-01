@@ -27,6 +27,7 @@ struct QuotaRecord: Codable, Equatable {
     var balance: Double?
     var allowance: Double?
     var expiresAt: Date?
+    var permanentBalance: Double?
     var cpaTodayCost: Double?
     var cpaCost: Double?
     /// OpenCode Go's rolling/weekly/monthly windows, shown as progress bars.
@@ -43,6 +44,10 @@ struct QuotaRecord: Codable, Equatable {
 
 enum CPAAccountSourceKind {
     case cpa, quick
+
+    func prefix(_ id: String) -> String {
+        self == .cpa ? QuotaRecordStore.cpaPrefix(id) : QuotaRecordStore.quickKey(id) + "/"
+    }
 }
 
 /// One CPA or Quick source's last successful account list.
@@ -67,11 +72,7 @@ struct CPAAccountList: Codable, Equatable {
         let entries = accounts ?? []
         let ranks = Dictionary((accountOrder ?? []).enumerated().map { ($0.element, $0.offset) },
                                uniquingKeysWith: { first, _ in first })
-        return entries.enumerated().sorted {
-            let left = ranks[$0.element.id] ?? Int.max
-            let right = ranks[$1.element.id] ?? Int.max
-            return left == right ? $0.offset < $1.offset : left < right
-        }.map(\.element)
+        return entries.sorted { (ranks[$0.id] ?? Int.max) < (ranks[$1.id] ?? Int.max) }
     }
 
     func isUsageEnabled(_ id: String) -> Bool {
@@ -105,9 +106,10 @@ struct CPAAccountList: Codable, Equatable {
 
     /// Retain local ordering, append new accounts, and forget removed ones.
     mutating func acceptAccounts(_ entries: [Entry]) {
-        let ids = Set(entries.map(\.id))
+        let orderedIDs = entries.map(\.id)
+        let ids = Set(orderedIDs)
         var seen: Set<String> = []
-        accountOrder = ((accountOrder ?? accounts?.map(\.id) ?? []) + entries.map(\.id))
+        accountOrder = ((accountOrder ?? accounts?.map(\.id) ?? []) + orderedIDs)
             .filter { ids.contains($0) && seen.insert($0).inserted }
         usageDisabled = usageDisabled?.filter { ids.contains($0) }
         accounts = entries
@@ -145,6 +147,19 @@ struct QuotaRecordFile: Codable, Equatable {
         var list = self[.quick, id] ?? CPAAccountList()
         change(&list)
         self[.quick, id] = list
+    }
+
+    @discardableResult
+    mutating func acceptAccounts(_ entries: [CPAAccountList.Entry], kind: CPAAccountSourceKind, id: String) -> CPAAccountList {
+        var list = self[kind, id] ?? CPAAccountList()
+        list.acceptAccounts(entries)
+        list.error = nil
+        if kind == .cpa { list.failedAt = nil }
+        self[kind, id] = list
+        let prefix = kind.prefix(id)
+        let keep = Set(entries.map { prefix + $0.id })
+        records = records.filter { !$0.key.hasPrefix(prefix) || keep.contains($0.key) }
+        return list
     }
 
     func orderedAPIServiceKinds(in sources: [APISource]) -> [APIKind] {
@@ -198,9 +213,7 @@ struct QuotaSweepTracker {
     }
 }
 
-/// The single place both pages keep query results: one record per account,
-/// saved to disk and read back at launch. Views only read records; a query
-/// only updates the one record it belongs to. Main thread only.
+/// Shared on-disk quota records. Mutations run on the main thread.
 final class QuotaRecordStore: ObservableObject {
     static let shared = QuotaRecordStore()
 
@@ -240,13 +253,17 @@ final class QuotaRecordStore: ObservableObject {
     /// True when the account may be queried: never tried, or last tried at
     /// least three minutes ago.
     func isDue(_ key: String, now: Date = Date()) -> Bool {
-        guard let last = file.records[key]?.attemptedAt else { return true }
-        return now.timeIntervalSince(last) >= Self.minimumInterval
+        Self.isDue(since: file.records[key]?.attemptedAt, now: now)
+    }
+
+    static func isDue(since attempt: Date?, now: Date = Date()) -> Bool {
+        guard let attempt else { return true }
+        return now.timeIntervalSince(attempt) >= minimumInterval
     }
 
     /// Start the three-minute clock for accounts about to be queried.
-    func markAttempt(_ keys: [String], at date: Date = Date()) {
-        guard !keys.isEmpty else { return }
+    func markAttempt(_ keys: [String]) {
+        let date = Date()
         mutate { file in
             for key in keys { file.records[key, default: QuotaRecord()].attemptedAt = date }
         }

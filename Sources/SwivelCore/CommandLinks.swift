@@ -27,8 +27,6 @@ enum CommandLinks {
                     && (current.contains("Swivel") || current.contains("swivel-sync"))
                 guard ours || !fm.fileExists(atPath: link) else { continue }
                 try? fm.removeItem(atPath: link)
-            } else if fm.fileExists(atPath: link) {
-                continue   // a real file or folder of the user's: never touched
             }
             try? fm.createSymbolicLink(atPath: link, withDestinationPath: target)
         }

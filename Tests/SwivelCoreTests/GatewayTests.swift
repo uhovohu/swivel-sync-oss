@@ -127,75 +127,45 @@ struct GatewayTests {
 
     // MARK: - Usage
 
-    private func line(id: String, time: String, model: String = "claude-opus-5-5",
-                      entrypoint: String = "claude-desktop", input: Int = 10, output: Int = 5,
-                      cacheWrite: Int = 100, cacheRead: Int = 1000) -> String {
-        let obj: [String: Any] = [
-            "entrypoint": entrypoint, "timestamp": time,
-            "message": ["id": id, "model": model,
-                        "usage": ["input_tokens": input, "output_tokens": output,
-                                  "cache_creation_input_tokens": cacheWrite, "cache_read_input_tokens": cacheRead]],
-        ]
-        return String(data: try! JSONSerialization.data(withJSONObject: obj), encoding: .utf8)!
+    private func writeLedger(_ lines: String, session: String, now: Date) throws {
+        let dir = home.appendingPathComponent("\(session)/usage-ledger")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("2026-11-26.ndjson")
+        try lines.write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
     }
 
-    @Test func parseDedupesAndFilters() {
-        let lines = [
-            line(id: "a", time: "2026-11-26T01:00:00.000Z", output: 1),
-            line(id: "a", time: "2026-11-26T01:00:01.000Z", output: 50),          // later line wins
-            line(id: "b", time: "2026-11-26T01:00:00Z", entrypoint: "cli"),        // not desktop
-            line(id: "c", time: "2026-11-26T01:00:00Z", input: 0, output: 0, cacheWrite: 0, cacheRead: 0),
-            "not json claude-desktop",
-        ]
-        let records = GatewayUsageScanner.parse(Data(lines.joined(separator: "\n").utf8))
-        #expect(Set(records.keys) == ["a"])
-        #expect(records["a"]?.tokens == 10 + 50 + 100 + 1000)
-    }
-
-    @Test func attributionFollowsPeriods() {
-        let now = Date(timeIntervalSince1970: 1_000_000)
-        func at(_ hoursAgo: Double) -> Date { now.addingTimeInterval(-hoursAgo * 3600) }
-        func rec(_ id: String, _ hoursAgo: Double, _ model: String = "m1", _ tokens: Int = 10) -> UsageRecord {
-            UsageRecord(id: id, time: at(hoursAgo), model: model, tokens: tokens)
-        }
-        let history = [GatewayPeriod(at: at(100), gateway: "g1"),
-                       GatewayPeriod(at: at(50), gateway: nil),
-                       GatewayPeriod(at: at(20), gateway: "g2")]
-        let records = [
-            rec("before", 120),              // before any record: no one
-            rec("g1-week", 90),              // g1, 7d only
-            rec("official", 30),             // official: no one
-            rec("g2-day", 2, "m1", 7),       // g2, today
-            rec("g2-week", 19, "m2", 100),   // g2, before today
-            rec("old", 200),                 // outside 7 days
-        ]
-        let usage = GatewayUsageScanner.attribute(records, history: history, untrustedSince: nil,
-                                                  now: now, dayStart: at(5))
-        #expect(usage["g1"] == [GatewayModelUsage(model: "m1", day: 0, week: 10)])
-        #expect(usage["g2"] == [GatewayModelUsage(model: "m2", day: 0, week: 100),
-                                GatewayModelUsage(model: "m1", day: 7, week: 7)])
-
-        // Changed outside Swivel since its last switch: that stretch is no one's.
-        let untrusted = GatewayUsageScanner.attribute(records, history: history, untrustedSince: at(20),
-                                                      now: now, dayStart: at(5))
-        #expect(untrusted["g2"] == nil)
-        #expect(untrusted["g1"] != nil)
-    }
-
-    @Test func scannerReadsTranscriptsAndSubagents() throws {
+    @Test func ledgerAddsFourCountsForEachModelAndSkipsBadLines() throws {
         defer { cleanup() }
-        let projects = home.appendingPathComponent("projects")
-        let main = projects.appendingPathComponent("p1/s1.jsonl")
-        let sub = projects.appendingPathComponent("p1/s1/subagents/agent-1.jsonl")
-        try FileManager.default.createDirectory(at: sub.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let now = Date()
-        let stamp = ISO8601DateFormatter().string(from: now)
-        try line(id: "x", time: stamp).write(to: main, atomically: true, encoding: .utf8)
-        try line(id: "y", time: stamp).write(to: sub, atomically: true, encoding: .utf8)
-        let scanner = GatewayUsageScanner(projects: projects)
-        #expect(Set(scanner.records(now: now).map(\.id)) == ["x", "y"])
-        try (line(id: "x", time: stamp) + "\n" + line(id: "z", time: stamp)).write(to: main, atomically: true, encoding: .utf8)
-        #expect(Set(scanner.records(now: now).map(\.id)) == ["x", "y", "z"])
+        let now = Date(timeIntervalSince1970: 1795737600)
+        try writeLedger("""
+            {"ts":1795737600000,"origin":"turn","models":{"a":{"inputTokens":1,"outputTokens":2,"cacheReadTokens":4,"cacheWriteTokens":8,"cacheWrite5mTokens":8},"b":{"inputTokens":2,"outputTokens":3,"cacheReadTokens":4,"cacheWriteTokens":5}}}
+            not json
+            {"ts":"bad","models":{}}
+            """, session: "one/two", now: now)
+        try writeLedger("""
+            {"ts":1795737600000,"origin":"title","models":{"a":{"inputTokens":3,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0}}}
+            """, session: "three/four", now: now)
+        let usage = GatewayUsageScanner.usage(sessions: home, history: [.init(at: now, gateway: "g")], now: now)
+        #expect(usage["g"] == [.init(model: "a", day: 18, week: 18), .init(model: "b", day: 14, week: 14)])
+    }
+
+    @Test func ledgerAttributesBySwitchTime() throws {
+        defer { cleanup() }
+        let now = Calendar.current.startOfDay(for: Date()).addingTimeInterval(3600)
+        let switchTime = Int(now.timeIntervalSince1970) * 1000
+        // First record is older than 168h. The last three straddle the
+        // official interval, with millisecond precision at the switch to g2.
+        let timestamps = [switchTime - 168 * 3600000 - 1, switchTime - 86400000,
+                          switchTime - 2, switchTime - 1, switchTime]
+        try writeLedger(timestamps.map { ts in
+            #"{"ts":\#(ts),"origin":"connection_probe","models":{"m":{"inputTokens":1,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0}}}"#
+        }.joined(separator: "\n"), session: "account/session", now: now)
+        let history = [GatewayPeriod(at: now.addingTimeInterval(-8 * 86400), gateway: "g1"),
+                       GatewayPeriod(at: Date(timeIntervalSince1970: Double(switchTime - 1) / 1000), gateway: nil),
+                       GatewayPeriod(at: now, gateway: "g2")]
+        let usage = GatewayUsageScanner.usage(sessions: home, history: history, now: now)
+        #expect(usage == ["g1": [.init(model: "m", day: 1, week: 2)], "g2": [.init(model: "m", day: 1, week: 1)]])
     }
 
     // MARK: - Formatting

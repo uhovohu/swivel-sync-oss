@@ -8,16 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let statusChecker = ClaudeStatusChecker()
     private lazy var switcher = SwitchCoordinator(manager: manager)
 
-    // UI layer: one observable model feeding the SwiftUI popover, and
-    // the AppKit controller that hosts it. Constructed in
-    // applicationDidFinishLaunching once the status item exists.
     private lazy var viewModel = SwivelViewModel(manager: manager, statusChecker: statusChecker)
     private var statusItemController: StatusItemController?
-    private var refreshNotifyToken: Int32 = 0
-    private var refreshLocalNotifyToken: Int32 = 0
-    private var refreshCPANotifyToken: Int32 = 0
-    private var refreshAPINotifyToken: Int32 = 0
-    private var reloadConfigNotifyToken: Int32 = 0
     private let syncSettingsWindow = SyncSettingsWindow()
     @MainActor private lazy var localStore = LocalQuotaStore(manager: manager)
     @MainActor private lazy var localSettingsWindow = LocalSettingsWindow()
@@ -57,15 +49,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installEditMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            // Layer-backed so we can animate the pulse below. Has to
-            // be set up front; flipping wantsLayer later invalidates
-            // the drawing-heavy icon we've already installed.
             button.wantsLayer = true
             button.imagePosition = .imageLeft
         }
 
-        // Popover + right-click fallback take over the button's click
-        // handling (the old NSMenu attached via `statusItem.menu`).
         let actions = makeUIActions()
         let controller = StatusItemController(
             statusItem: statusItem,
@@ -73,51 +60,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fallbackMenu: makeFallbackMenu()
         )
         controller.onWillShow = { [weak self] in
-            // Same job menuWillOpen did: nearly-real-time status without
-            // busy polling. Throttled inside ClaudeStatusChecker.
             self?.statusChecker.checkNow()
-            // Opening the popover never queries usage: it shows the stored
-            // records.
             self?.viewModel.refresh()
         }
         statusItemController = controller
 
-        // Swivel Sync: `claude-usage` posts this Darwin notification to ask
-        // for a query, subject to the same per-account three-minute rule as
-        // the button.
-        notify_register_dispatch("com.uhovohu.swivel-sync.refresh", &refreshNotifyToken, DispatchQueue.main) { [weak self] _ in
-            self?.viewModel.queryUsage()
-        }
-        notify_register_dispatch("com.uhovohu.swivel-sync.refresh-local", &refreshLocalNotifyToken, DispatchQueue.main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.localStore.refreshFromNotification()
+        // Registrations live for the lifetime of the app.
+        func observe(_ name: String, _ action: @escaping @MainActor () -> Void) {
+            var token: Int32 = 0
+            notify_register_dispatch(name, &token, .main) { _ in
+                MainActor.assumeIsolated { action() }
             }
         }
-        notify_register_dispatch("com.uhovohu.swivel-sync.refresh-cpa", &refreshCPANotifyToken, DispatchQueue.main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.cpaStore.refreshFromNotification(.cpa)
-            }
-        }
-        notify_register_dispatch(KeyImport.reloadNotification, &reloadConfigNotifyToken, DispatchQueue.main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.applyPendingKeyImports()
-            }
-        }
-        notify_register_dispatch("com.uhovohu.swivel-sync.refresh-api", &refreshAPINotifyToken, DispatchQueue.main) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.cpaStore.refreshFromNotification(.api)
-            }
-        }
+        observe("com.uhovohu.swivel-sync.refresh") { [weak self] in self?.viewModel.queryUsage() }
+        observe("com.uhovohu.swivel-sync.refresh-local") { [weak self] in self?.localStore.refreshFromNotification() }
+        observe("com.uhovohu.swivel-sync.refresh-cpa") { [weak self] in self?.cpaStore.refreshFromNotification(.cpa) }
+        observe(KeyImport.reloadNotification) { [weak self] in self?.applyPendingKeyImports() }
+        observe("com.uhovohu.swivel-sync.refresh-api") { [weak self] in self?.cpaStore.refreshFromNotification(.api) }
 
         applyPendingKeyImports()
         refreshUI()
 
-        // Start polling Anthropic's public status page. On each update:
-        //   1. redraw the menu bar icon (status ray color changes),
-        //   2. refresh the view model (textual status line + usage data),
-        //   3. start/stop the attention pulse based on the new level.
         statusChecker.onUpdate = { [weak self] snapshot in
-            guard let self = self else { return }
+            guard let self else { return }
             let displayed = self.viewModel.serviceStatus
             guard displayed?.level != snapshot.level || displayed?.description != snapshot.description else { return }
             self.refreshUI()
@@ -127,9 +92,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         activityMonitor.start()
 
-        // Ask once for permission to post "Switched to…" banners. Denial
-        // is fine — `notify()` silently no-ops if the system rejects
-        // the request. The prompt appears on first launch only.
         UNUserNotificationCenter.current().requestAuthorization(
             options: [.alert, .sound]
         ) { _, _ in }
@@ -173,14 +135,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.statusItemController?.closePopover()
                 self?.setSwitchingUI(target: name)
             },
-            onProgress: { [weak self] status in
-                guard let button = self?.statusItem.button else { return }
-                MainActor.assumeIsolated {
-                    button.toolTip = status
-                }
-            },
+            onProgress: updateProgress,
             onSuccess: { [weak self] in
-                guard let self = self else { return }
+                guard let self else { return }
                 self.viewModel.accountSwitchFinished()
                 self.refreshUI()
                 Dialogs.notify(title: "已切换到 \(name)", body: "Claude 正在重新打开。")
@@ -193,18 +150,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             },
             onFailure: { [weak self] error in
-                guard let self = self else { return }
+                guard let self else { return }
                 self.viewModel.accountSwitchFinished()
-                self.clearSwitchingUI()
+                self.refreshStatusItem()
                 Dialogs.alert("切换失败", style: .critical, detail: error.localizedDescription)
             }
         )
     }
 
-    /// Dim the menu bar icon to ~45% opacity and update the tooltip
-    /// while a switch is in progress, so the user gets visible feedback
-    /// that the app is working (the menu is closed so a progress line
-    /// inside the menu wouldn't help).
+    private func updateProgress(_ status: String) {
+        MainActor.assumeIsolated { statusItem.button?.toolTip = status }
+    }
+
     private func setSwitchingUI(target: String) {
         guard let button = statusItem.button else { return }
         let base = currentStatusIcon()
@@ -217,52 +174,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.toolTip = "正在切换到 \(target)…"
     }
 
-    private func clearSwitchingUI() {
-        statusItem.button?.image = currentStatusIcon()
-        refreshTitle()
-    }
-
     /// Prefer the bundled template icon; the symbol also supports builds
     /// launched without the packaged resources.
     private func currentStatusIcon() -> NSImage {
-        StatusIconRenderer.makeTemplate(style: MenuBarIconStyle.current)
+        StatusIconRenderer.makeTemplate()
             ?? NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: "Swivel Sync")
             ?? NSImage()
     }
 
-    // MARK: - Status pulse
-    //
-    // When Claude's service status is anything other than "operational",
-    // slowly pulse the whole menu bar icon's opacity. Motion breaks
-    // through any color-on-color camouflage and reads at a glance —
-    // useful when the profile color happens to share a hue with the
-    // status-ray color (most of the current palette does). The pulse
-    // is intentionally slow (~1.3s full cycle) and shallow (only down
-    // to 55% opacity) so it reads as "heads up" rather than urgent.
-
-    private static let pulseAnimationKey = "swivel.statusPulse"
-
-    /// Start or stop the pulse based on the latest status snapshot.
-    /// No-op if the already-running state matches the desired state.
-    private func updateStatusPulse(for level: ClaudeStatusLevel?) {
-        let shouldPulse: Bool = {
-            switch level {
-            case .minor?, .major?, .critical?, .maintenance?: return true
-            default: return false
-            }
-        }()
-        if shouldPulse {
-            startStatusPulse()
-        } else {
-            stopStatusPulse()
-        }
-    }
-
-    private func startStatusPulse() {
-        guard let button = statusItem.button else { return }
-        button.wantsLayer = true
-        if button.layer?.animation(forKey: Self.pulseAnimationKey) != nil {
-            return  // already pulsing
+    private func updateStatusPulse(for level: ClaudeStatusLevel) {
+        guard let layer = statusItem.button?.layer else { return }
+        let key = "swivel.statusPulse"
+        switch level {
+        case .none, .unknown:
+            layer.removeAnimation(forKey: key)
+            return
+        case .minor, .major, .critical, .maintenance:
+            guard layer.animation(forKey: key) == nil else { return }
         }
         let anim = CABasicAnimation(keyPath: "opacity")
         anim.fromValue = 1.0
@@ -271,11 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         anim.autoreverses = true
         anim.repeatCount = .infinity
         anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        button.layer?.add(anim, forKey: Self.pulseAnimationKey)
-    }
-
-    private func stopStatusPulse() {
-        statusItem.button?.layer?.removeAnimation(forKey: Self.pulseAnimationKey)
+        layer.add(anim, forKey: key)
     }
 
     private static func idleToolTip(for manager: ProfileManager) -> String {
@@ -287,18 +211,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return "Swivel Sync — 当前：\(name)"
         } else {
             return "Swivel Sync — 未选账号"
-        }
-    }
-
-    /// Keep the menu bar item compact — just the icon, no text. The profile
-    /// color in the icon already identifies which account is active; the
-    /// name lives in the tooltip and the menu itself.
-    private func refreshTitle() {
-        guard let button = statusItem.button else { return }
-        let tooltip = Self.idleToolTip(for: manager)
-        MainActor.assumeIsolated {
-            button.title = ""
-            button.toolTip = tooltip
         }
     }
 
@@ -319,10 +231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Refresh everything the user can see: tooltip, menu bar icon (unless an
-    /// account/sync operation is currently displaying progress), and the view
-    /// model feeding the popover.
-    private func refreshUI() {
+    private func refreshStatusItem() {
         if let button = statusItem.button {
             Self.applyIdleStatusBarState(
                 to: button,
@@ -331,22 +240,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 icon: currentStatusIcon()
             )
         }
+    }
+
+    private func refreshUI() {
+        refreshStatusItem()
         viewModel.refresh()
     }
 
     // MARK: - UI intents
 
-    /// Bundle the SwiftUI popover's intents onto the existing handlers.
-    /// Every closure closes the popover first: the handlers present
-    /// modal NSAlerts, which would steal key status from the transient
-    /// popover and dismiss it mid-interaction anyway — closing up front
-    /// makes that deterministic.
     private func makeUIActions() -> UIActions {
         var actions = UIActions()
-        let closing: (@escaping () -> Void) -> () -> Void = { [weak self] body in
-            return {
-                self?.statusItemController?.closePopover()
-                body()
+        func closing(_ body: @escaping (AppDelegate) -> Void) -> () -> Void {
+            { [weak self] in
+                guard let self else { return }
+                self.statusItemController?.closePopover()
+                body(self)
             }
         }
         actions.switchTo = { [weak self] name in
@@ -356,14 +265,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         actions.refreshUsage = { [weak self] name in
             self?.viewModel.queryUsage(only: name) ?? false
         }
-        actions.addAccount = closing { [weak self] in self?.handleAddAccount() }
-        actions.updateCurrent = closing { [weak self] in self?.handleUpdateCurrent() }
+        actions.addAccount = closing { $0.handleAddAccount() }
+        actions.updateCurrent = closing { $0.handleUpdateCurrent() }
         actions.rename = { [weak self] name in
             self?.statusItemController?.closePopover()
             self?.renameProfile(name)
         }
         actions.move = { [weak self] name, offset in
-            guard let self = self else { return }
+            guard let self else { return }
             do {
                 try self.manager.moveProfile(name, by: offset)
                 self.refreshUI()
@@ -372,7 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         actions.toggleUsage = { [weak self] name in
-            guard let self = self else { return }
+            guard let self else { return }
             do {
                 try self.manager.toggleUsage(for: name)
                 self.refreshUI()
@@ -380,9 +289,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Dialogs.alert("保存设置失败", style: .warning, detail: error.localizedDescription)
             }
         }
-        actions.syncNow = closing { [weak self] in self?.handleSyncNow() }
-        actions.syncPreview = closing { [weak self] in self?.handleSyncPreview() }
-        actions.syncSettings = closing { [weak self] in self?.openSyncSettings() }
+        actions.syncNow = closing { $0.handleSyncNow() }
+        actions.syncPreview = closing { $0.handleSyncPreview() }
+        actions.syncSettings = closing { $0.openSyncSettings() }
         actions.localSettings = { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
@@ -392,14 +301,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         actions.cpaSettings = { [weak self] in
             Task { @MainActor in
-                guard let self = self else { return }
+                guard let self else { return }
                 self.statusItemController?.closePopover()
                 self.cpaSettingsWindow.show(store: self.cpaStore)
             }
         }
         actions.apiSettings = { [weak self] in
             Task { @MainActor in
-                guard let self = self else { return }
+                guard let self else { return }
                 self.statusItemController?.closePopover()
                 self.apiSettingsWindow.show(store: self.cpaStore) { [weak self] in
                     guard let self else { return }
@@ -462,9 +371,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.gatewayChange("删除失败") { try self.gatewayModel.remove(id) }
             }
         }
-        actions.openSyncBackups = closing { [weak self] in
-            guard let self = self else { return }
-            let root = SyncEngine.backupRoot(for: self.manager)
+        actions.openSyncBackups = closing { app in
+            let root = SyncEngine.backupRoot(for: app.manager)
             try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             NSWorkspace.shared.open(root)
         }
@@ -485,7 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         actions.openStatusPage = { [weak self] in self?.handleOpenStatusPage() }
-        actions.about = closing { [weak self] in self?.handleAbout() }
+        actions.about = closing { $0.handleAbout() }
         actions.help = { [weak self] in self?.handleOpenHelp() }
         actions.quit = { NSApp.terminate(nil) }
         return actions
@@ -504,12 +412,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // MARK: - Actions
-    //
-    // Invoked through the UIActions closure bundle (popover) and, for
-    // About, the right-click fallback NSMenu's
-    // selectors. Bodies unchanged from the NSMenu era — the dialogs,
-    // alerts, and coordinator calls are the stable core the SwiftUI
-    // popover delegates to.
 
     @MainActor private func switchToGateway(_ id: String) {
         guard let gateway = manager.gateways().first(where: { $0.id == id }) else { return }
@@ -573,16 +475,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func handleUpdateCurrent() {
-        if manager.incompleteSwitchTarget() == nil, manager.activeProfile() == nil {
+        let active = manager.activeProfile()
+        if manager.incompleteSwitchTarget() == nil, active == nil {
             Dialogs.alert("没有当前账号", style: .informational,
                   detail: "先切换到一个账号，再用 Claude 当前的登录更新它。")
             return
         }
-        let activeLabel = manager.activeProfile() ?? ""
         do {
             try manager.updateCurrent()
             refreshUI()
-            Dialogs.notify(title: "已更新 \(activeLabel)", body: "快照已重新保存。")
+            Dialogs.notify(title: "已更新 \(active ?? "")", body: "快照已重新保存。")
         } catch {
             Dialogs.alert("更新失败", style: .critical, detail: error.localizedDescription)
         }
@@ -666,31 +568,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         switch a.runModal() {
         case .alertSecondButtonReturn:
-            if let url = URL(string: Self.helpDocURL) {
-                NSWorkspace.shared.open(url)
-            }
+            handleOpenHelp()
         case .alertThirdButtonReturn:
-            if let url = URL(string: Self.helpURL) {
-                NSWorkspace.shared.open(url)
-            }
+            NSWorkspace.shared.open(Self.helpURL)
         default:
             break
         }
     }
 
     func handleOpenStatusPage() {
-        if let url = URL(string: "https://status.claude.com") {
-            NSWorkspace.shared.open(url)
-        }
+        NSWorkspace.shared.open(URL(string: "https://status.claude.com")!)
         // Nudge an immediate re-check in case the user noticed an issue and
         // wants the menu state to refresh without waiting for the next poll.
         statusChecker.checkNow()
     }
 
     func handleOpenHelp() {
-        if let url = URL(string: Self.helpDocURL) {
-            NSWorkspace.shared.open(url)
-        }
+        NSWorkspace.shared.open(Self.helpURL.appendingPathComponent("blob/main/docs/help.zh-CN.md"))
     }
 
     // MARK: - Swivel Sync: sync actions
@@ -720,26 +614,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.syncSettingsWindow.close()
                 self?.setSwitchingUI(target: "同步")
             },
-            onProgress: { [weak self] status in
-                guard let button = self?.statusItem.button else { return }
-                MainActor.assumeIsolated {
-                    button.toolTip = status
-                }
-            },
+            onProgress: updateProgress,
             onCompletion: { [weak self] outcome in
-                guard let self = self else { return }
-                self.clearSwitchingUI()
-                switch outcome {
-                case .success(let r) where r.ok:
+                self?.finishSync(outcome, failureTitle: "同步失败") { r in
                     Dialogs.notify(title: r.changed > 0 ? "已同步 \(r.changed) 处" : "各边已经一致", body: "Claude 保持关闭。")
-                case .success(let r):
-                    Dialogs.alert("同步失败", style: .warning,
-                                  detail: "Claude 保持关闭。\n\n" + r.output)
-                case .failure(let e):
-                    Dialogs.alert("同步失败", style: .critical, detail: e.localizedDescription)
                 }
             }
         )
+    }
+
+    private func finishSync(_ outcome: Result<SyncEngine.Result, Error>, failureTitle: String,
+                            onSuccess: (SyncEngine.Result) -> Void) {
+        refreshStatusItem()
+        switch outcome {
+        case .success(let r) where r.ok:
+            onSuccess(r)
+        case .success(let r):
+            Dialogs.alert(failureTitle, style: .warning, detail: "Claude 保持关闭。\n\n" + r.output)
+        case .failure(let error):
+            Dialogs.alert(failureTitle, style: .critical, detail: error.localizedDescription)
+        }
     }
 
     func handleRestoreBackup() {
@@ -791,23 +685,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.statusItemController?.closePopover()
                 self?.setSwitchingUI(target: "恢复")
             },
-            onProgress: { [weak self] status in
-                guard let button = self?.statusItem.button else { return }
-                MainActor.assumeIsolated {
-                    button.toolTip = status
-                }
-            },
+            onProgress: updateProgress,
             onCompletion: { [weak self] outcome in
-                guard let self = self else { return }
-                self.clearSwitchingUI()
-                switch outcome {
-                case .success(let r) where r.ok:
+                self?.finishSync(outcome, failureTitle: "恢复失败") { _ in
                     Dialogs.notify(title: "已恢复", body: "对话列表已恢复到所选时间点。")
-                case .success(let r):
-                    Dialogs.alert("恢复失败", style: .warning,
-                                  detail: "Claude 保持关闭。\n\n" + r.output)
-                case .failure(let e):
-                    Dialogs.alert("恢复失败", style: .critical, detail: e.localizedDescription)
                 }
             }
         )
@@ -815,7 +696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func handleSyncPreview() {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
             let r = SyncEngine.run(manager: self.manager, dryRun: true)
             DispatchQueue.main.async {
                 let a = NSAlert()
@@ -836,9 +717,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Canonical project URLs. Surfaced via the Help menu and the About
-    /// dialog. Update these when the repository moves.
-    static let helpURL = "https://github.com/uhovohu/swivel-sync-oss"
-    static let helpDocURL = "https://github.com/uhovohu/swivel-sync-oss/blob/main/docs/help.zh-CN.md"
+    private static let helpURL = URL(string: "https://github.com/uhovohu/swivel-sync-oss")!
 
 }

@@ -2,30 +2,21 @@ import SwiftUI
 
 /// Formatting and colors shared by quota rows.
 enum UsageFormatting {
-    /// Short "time-until-reset" used by quota rows.
-    ///   >= 24h → "3d 21h" or "4d" when hours are zero (weekly windows)
-    ///   >= 1h  → "1h 47m" or "2h" when minutes are zero
-    ///   1m–59m → "47m"
-    ///   <= 0   → "due"
     static func shortResetDelta(to reset: Date) -> String {
-        let delta = reset.timeIntervalSince(Date())
+        let delta = reset.timeIntervalSinceNow
         if delta <= 0 { return "due" }
         if delta < 60 { return "<1m" }
         if delta < 3600 { return "\(Int(delta / 60))m" }
         if delta < 86400 {
             let h = Int(delta / 3600)
-            let m = Int((delta - Double(h) * 3600) / 60)
+            let m = Int(delta / 60) % 60
             return m > 0 ? "\(h)h \(m)m" : "\(h)h"
         }
         let d = Int(delta / 86400)
-        let h = Int((delta - Double(d) * 86400) / 3600)
+        let h = Int(delta / 3600) % 24
         return h > 0 ? "\(d)d \(h)h" : "\(d)d"
     }
 
-    /// Single source of truth for usage→color. Calm by default: a quiet
-    /// neutral in the healthy band so a list of low-usage rows doesn't read
-    /// as a wall of green; amber and red are reserved for genuine pressure
-    /// (signal by exception, matching the menu-bar icon's philosophy).
     static let warningAt: Double = 0.75
     static let criticalAt: Double = 0.9
 
@@ -36,11 +27,7 @@ enum UsageFormatting {
     }
 }
 
-/// Shared newline-joined-ID-set operations for a row's collapsed state,
-/// stored under a caller-given `@AppStorage` key. Three row views each kept
-/// their own copy of this same split/contains/toggle logic; the `@AppStorage`
-/// key itself stays with each call site unchanged, so already-saved
-/// collapsed state keeps reading back correctly.
+/// Collapsed row IDs are stored in order, separated by newlines.
 enum CollapsedIDs {
     static func contains(_ raw: String, _ id: String) -> Bool {
         raw.split(separator: "\n").contains(Substring(id))
@@ -61,16 +48,10 @@ enum CollapsedIDs {
     }
 }
 
-/// A menu item's label with a literal " ✓" suffix when checked. Four call
-/// sites built this text the same way for a borderless Menu (no native
-/// Toggle checkmark rendering there).
 func labelWithCheck(_ title: String, checked: Bool) -> Text {
     checked ? Text("\(title) ✓") : Text(title)
 }
 
-/// The 9×9 rounded-corner color block shown on an account/gateway row.
-/// `AccountRowView` and `GatewayRowView` built this identically, differing
-/// only in where the hex string comes from.
 func rowColorSwatch(_ colorHex: String?) -> some View {
     let color = colorHex.flatMap { Color(hexString: $0) } ?? Color(.systemGray)
     return RoundedRectangle(cornerRadius: 2.5)
@@ -82,11 +63,6 @@ func rowColorSwatch(_ colorHex: String?) -> some View {
         .frame(width: 9, height: 9)
 }
 
-/// The row-management menu's "更改颜色" submenu: "无" plus the 10 presets
-/// from `MenuStyle.colorPresets`, each checked against `currentHex`.
-/// `AccountRowView` and `GatewayRowView` built this identically, differing
-/// only in the action that sets the new color.
-@ViewBuilder
 func rowColorMenu(currentHex: String?, setColor: @escaping (String?) -> Void) -> some View {
     Menu("更改颜色") {
         Button {
@@ -112,11 +88,6 @@ func rowColorMenu(currentHex: String?, setColor: @escaping (String?) -> Void) ->
     }
 }
 
-/// A row's trailing ✓/⇄ marker: a checkmark for the active account/gateway,
-/// an explicit switch button for every other row. `AccountRowView` and
-/// `GatewayRowView` built this identically, differing only in the help text
-/// and the switch action. Switching quits and relaunches Claude, so it's a
-/// deliberate target rather than a click anywhere on the row.
 @ViewBuilder
 func rowStatusActionSlot(isActive: Bool, activeHelp: String, inactiveHelp: String, switchAction: @escaping () -> Void) -> some View {
     if isActive {

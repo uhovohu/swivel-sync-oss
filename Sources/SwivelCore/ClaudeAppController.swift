@@ -5,26 +5,22 @@ enum ClaudeAppController {
     static let bundleID = "com.anthropic.claudefordesktop"
     private static let log = Logger(subsystem: "com.swivel.app", category: "ClaudeAppController")
 
+    private static var runningApps: [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+    }
+
     static func isRunning() -> Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+        !runningApps.isEmpty
     }
 
     static func quit() {
-        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
+        for app in runningApps {
             app.terminate()
-        }
-    }
-
-    /// Force-terminate Claude if it won't quit cleanly.
-    static func forceQuit() {
-        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) {
-            app.forceTerminate()
         }
     }
 
     /// Block until Claude is no longer running, or timeout expires.
     /// Escalates to forceTerminate halfway through.
-    @discardableResult
     static func waitUntilQuit(timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         let escalateAt = Date().addingTimeInterval(timeout / 2)
@@ -32,7 +28,7 @@ enum ClaudeAppController {
         while Date() < deadline {
             if !isRunning() { return true }
             if !escalated, Date() > escalateAt {
-                forceQuit()
+                for app in runningApps { app.forceTerminate() }
                 escalated = true
             }
             Thread.sleep(forTimeInterval: 0.25)

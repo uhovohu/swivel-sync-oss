@@ -37,15 +37,13 @@ enum SyncEngine {
         let support = manager.home.appendingPathComponent("Library/Application Support")
         let active = manager.activeProfile()
         let overrides = manager.syncDirOverrides()
-        let profiles = manager.listProfiles()
         func override(_ name: String) -> URL? {
-            guard let p = overrides[name], FileManager.default.fileExists(atPath: p) else { return nil }
+            guard let p = overrides[name], fm.fileExists(atPath: p) else { return nil }
             return URL(fileURLWithPath: p)
         }
-        var sides: [Side] = profiles.map { name in
+        var sides: [Side] = manager.listProfiles().map { name in
             if let o = override(name) { return Side(name: name, dir: o, note: "") }
-            let isActive = (name == active)
-            let configDir = isActive ? manager.claudeDir : manager.snapshotClaudeDir(for: name)
+            let configDir = name == active ? manager.claudeDir : manager.snapshotClaudeDir(for: name)
             guard let cfgDir = configDir,
                   let uuid = accountUUID(configAt: cfgDir.appendingPathComponent("config.json")) else {
                 return Side(name: name, dir: nil, note: "快照里找不到账号 ID")
@@ -138,39 +136,34 @@ enum SyncEngine {
             if let card = c[k]?[sid] { have[k] = card }
             else if let mk = m[k]?[sid] { dels[k] = mk }
         }
-        if have.isEmpty { return [] }
-
-        // Source = side that chatted last; ties go to the most recently written file.
-        let src = order.filter { have[$0] != nil }.max { a, b in
+        // Preserve side order for ties in both activity and modification time.
+        guard let src = order.filter({ have[$0] != nil }).max(by: { a, b in
             let ca = have[a]!, cb = have[b]!
             if ca.last != cb.last { return ca.last < cb.last }
             return mtime(ca.path) < mtime(cb.path)
-        }!
+        }) else { return [] }
         let s = have[src]!
-
-        // A deletion at or after the last chat wins everywhere.
-        // With deletion sync off, a deleted side is simply left alone.
-        if let dk = dels.keys.max(by: { dels[$0]!.time < dels[$1]!.time }), dels[dk]!.time >= s.last {
-            if !syncDeletes {
-                for k in dels.keys { dels[k] = Marker(path: dels[k]!.path, time: .max) }
-            } else {
-            return order.filter { have[$0] != nil }.map { Change(kind: .delete, from: dk, to: $0, sid: sid, title: have[$0]!.title) }
+        let deletion = dels.max { $0.value.time < $1.value.time }
+        let deletionWins = deletion.map { $0.value.time >= s.last } ?? false
+        if syncDeletes, deletionWins, let deletion {
+            return order.compactMap { name in
+                have[name].map { Change(kind: .delete, from: deletion.key, to: name, sid: sid, title: $0.title) }
             }
         }
 
         var out: [Change] = []
         for k in order where k != src {
-            if let d = dels[k] {
-                if d.time == .max { continue }
-                out.append(Change(kind: .restore, from: src, to: k, sid: sid, title: s.title))
-                continue
-            }
-            if let t = have[k] {
+            let kind: Kind
+            if dels[k] != nil {
+                if deletionWins { continue }
+                kind = .restore
+            } else if let t = have[k] {
                 if (try? Data(contentsOf: s.path)) == (try? Data(contentsOf: t.path)) { continue }
-                out.append(Change(kind: .update, from: src, to: k, sid: sid, title: s.title))
+                kind = .update
             } else {
-                out.append(Change(kind: .add, from: src, to: k, sid: sid, title: s.title))
+                kind = .add
             }
+            out.append(Change(kind: kind, from: src, to: k, sid: sid, title: s.title))
         }
         return out
     }
@@ -199,11 +192,12 @@ enum SyncEngine {
         let dirs = Dictionary(uniqueKeysWithValues: sides.map { ($0.name, $0.dir!) })
         let c = dirs.mapValues { cards($0) }
         let m = dirs.mapValues { markers($0) }
-        let ids = Set(c.values.flatMap(\.keys)).union(m.values.flatMap(\.keys))
+        let ids = Set(c.values.flatMap(\.keys))
+        let syncDeletes = manager.syncDeletes
 
-        let plan = ids.sorted().flatMap { planOne($0, order: order, c: c, m: m, syncDeletes: manager.syncDeletes) }
+        let plan = ids.sorted().flatMap { planOne($0, order: order, c: c, m: m, syncDeletes: syncDeletes) }
         var lines = plan.map { "\($0.kind.rawValue) \($0.from) -> \($0.to)：\($0.title)" }
-        let folders = folderOrderPlan(manager: manager, sides: sides.map(\.name))
+        let folders = folderOrderPlan(manager: manager, sides: order)
         if let folders {
             lines += folders.targets.map { "文件夹顺序 \(folders.source) -> \($0)" }
         }
@@ -217,13 +211,10 @@ enum SyncEngine {
             return Result(ok: true, changed: total, output: lines.joined(separator: "\n"))
         }
 
-        let stamp: String = {
-            let f = DateFormatter(); f.dateFormat = "yyyyMMdd_HHmmss"; return f.string(from: Date())
-        }()
         let root = backupRoot(for: manager)
         let bk: URL
         do {
-            bk = try createBackupDirectory(in: root, stamp: stamp)
+            bk = try createBackupDirectory(in: root)
         } catch {
             log.error("sync backup dir create failed: \(error.localizedDescription, privacy: .public)")
             lines.append("同步出错：\(error.localizedDescription)")
@@ -245,12 +236,12 @@ enum SyncEngine {
                 case .delete:
                     if fm.fileExists(atPath: card.path) { try fm.removeItem(at: card) }
                     try replace(m[ch.from]![ch.sid]!.path, to: target.appendingPathComponent("deleted_\(ch.sid)"))
-                case .restore:
+                case .add, .update, .restore:
                     try replace(c[ch.from]![ch.sid]!.path, to: card)
-                    let marker = target.appendingPathComponent("deleted_\(ch.sid)")
-                    if fm.fileExists(atPath: marker.path) { try fm.removeItem(at: marker) }
-                case .add, .update:
-                    try replace(c[ch.from]![ch.sid]!.path, to: card)
+                    if ch.kind == .restore {
+                        let marker = target.appendingPathComponent("deleted_\(ch.sid)")
+                        if fm.fileExists(atPath: marker.path) { try fm.removeItem(at: marker) }
+                    }
                 }
             }
         } catch {
@@ -260,7 +251,11 @@ enum SyncEngine {
         }
         // Pruning old backups only starts once the user confirms it (state
         // "backupKeep"), since the first prune would remove many old folders.
-        if let keep = manager.syncBackupKeep() { pruneBackups(in: root, keep: keep) }
+        if let keep = manager.syncBackupKeep() {
+            for backup in listBackups(manager: manager).dropFirst(max(keep, 1)) {
+                try? fm.removeItem(at: backup)
+            }
+        }
         lines.append("完成 \(total) 处；备份在 \(bk.path)")
         return Result(ok: true, changed: total, output: lines.joined(separator: "\n"))
     }
@@ -282,22 +277,11 @@ enum SyncEngine {
         // In gateway mode the folder order lives with Claude-3p, not the
         // official account parked in activeProfile — but only sync it when
         // Claude-3p is actually among the syncing sides.
-        let sourceName: String?
-        let sourceConfigDir: URL?
-        let sourceLiveDir: URL
-        if manager.activeGateway() != nil {
-            guard sides.contains(thirdPartyName) else { return nil }
-            sourceName = thirdPartyName
-            sourceConfigDir = thirdDir
-            sourceLiveDir = thirdDir
-        } else {
-            sourceName = manager.activeProfile()
-            sourceConfigDir = manager.claudeDir
-            sourceLiveDir = manager.claudeDir
-        }
-        guard let source = sourceName, sides.contains(source), let sourceConfigDir,
-              let sourceUUID = accountUUID(configAt: sourceConfigDir.appendingPathComponent("config.json")),
-              let order = epitaxyPrefs(sourceLiveDir.appendingPathComponent(file))?[key + sourceUUID] as? [Any]
+        let gatewayMode = manager.activeGateway() != nil
+        let sourceDir = gatewayMode ? thirdDir : manager.claudeDir
+        guard let source = gatewayMode ? thirdPartyName : manager.activeProfile(), sides.contains(source),
+              let sourceUUID = accountUUID(configAt: sourceDir.appendingPathComponent("config.json")),
+              let order = epitaxyPrefs(sourceDir.appendingPathComponent(file))?[key + sourceUUID] as? [Any]
         else { return nil }
 
         var targets: [String] = []
@@ -379,13 +363,10 @@ enum SyncEngine {
             return Result(ok: true, changed: 0, output: "所选备份里没有卡片，不用恢复")
         }
 
-        let stamp: String = {
-            let f = DateFormatter(); f.dateFormat = "yyyyMMdd_HHmmss"; return f.string(from: Date())
-        }()
         let root = backupRoot(for: manager)
         let bk: URL
         do {
-            bk = try createBackupDirectory(in: root, stamp: stamp)
+            bk = try createBackupDirectory(in: root)
         } catch {
             log.error("restore backup dir create failed: \(error.localizedDescription, privacy: .public)")
             return Result(ok: false, changed: 0, output: "恢复出错：\(error.localizedDescription)")
@@ -412,6 +393,12 @@ enum SyncEngine {
                        output: "已恢复到备份时间点（备份里共 \(winners.count) 条对话）；恢复前的备份在 \(bk.path)")
     }
 
+    private static func createBackupDirectory(in root: URL) throws -> URL {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        return try createBackupDirectory(in: root, stamp: formatter.string(from: Date()))
+    }
+
     static func createBackupDirectory(in root: URL, stamp: String) throws -> URL {
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         var name = "列表同步_\(stamp)"
@@ -429,14 +416,5 @@ enum SyncEngine {
     private static func replace(_ src: URL, to dst: URL) throws {
         if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
         try fm.copyItem(at: src, to: dst)
-    }
-
-    private static func pruneBackups(in backupRoot: URL, keep: Int) {
-        let all = ((try? fm.contentsOfDirectory(atPath: backupRoot.path)) ?? [])
-            .filter { $0.hasPrefix("列表同步_") }
-            .sorted()
-        for name in all.dropLast(max(keep, 1)) {
-            try? fm.removeItem(at: backupRoot.appendingPathComponent(name))
-        }
     }
 }

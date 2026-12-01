@@ -17,13 +17,11 @@ struct LocalLogin: Identifiable, Sendable {
     let kind: String
     let isPresent: @Sendable () -> Bool
     let read: @Sendable () throws -> LocalOAuthCredential
-    let renew: @Sendable (String, CPAQuotaClient) async throws -> LocalAccessToken
-    var prepare: @Sendable (CPAAuthFile, String, CPAQuotaClient) async throws -> CPAAuthFile = { file, _, _ in file }
 
     /// The main agy login, then one per account home made by `agy-account`.
     static var registry: [LocalLogin] {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return [agy(id: "agy", name: "Antigravity CLI（agy）", keychain: AgyLogin.keychain)]
+        return [agy(id: "agy", name: "Antigravity CLI（agy）", keychain: mainKeychain)]
             + agyHomes(in: home.appendingPathComponent(".agy-homes")).map { name, dir in
                 agy(id: "agy:\(name)", name: "Antigravity CLI（agy-\(name)）", keychain: HomeKeychainItem(home: dir))
             }
@@ -41,9 +39,7 @@ struct LocalLogin: Identifiable, Sendable {
     private static func agy(id: String, name: String, keychain: some LocalCredentialSource) -> LocalLogin {
         LocalLogin(id: id, name: name, kind: "antigravity",
                    isPresent: { keychain.isPresent() },
-                   read: { try LocalOAuthCredential.decode(keychain.read()) },
-                   renew: { try await AgyLogin.renew($0, client: $1) },
-                   prepare: { try await AgyLogin.prepare($0, token: $1, client: $2) })
+                   read: { try LocalOAuthCredential.decode(keychain.read()) })
     }
 
     /// The page's group title for a login kind.
@@ -85,7 +81,7 @@ private struct HomeKeychainItem: LocalCredentialSource {
     private func security(_ extra: [String]) -> (status: Int32, output: Data) {
         let keychain = home.appendingPathComponent("Library/Keychains/login.keychain-db").path
         _ = run(["unlock-keychain", "-p", "", keychain])
-        return run(["find-generic-password", "-s", "gemini", "-a", "antigravity"] + extra)
+        return run(["find-generic-password", "-s", "gemini", "-a", "antigravity"] + extra + [keychain])
     }
 
     func isPresent() -> Bool { security([]).status == 0 }
@@ -178,10 +174,7 @@ private struct LocalKeychainItem: LocalCredentialSource {
     }
 
     func isPresent() -> Bool {
-        var request = query
-        request[kSecReturnAttributes as String] = true
-        var attributes: CFTypeRef?
-        return SecItemCopyMatching(request as CFDictionary, &attributes) == errSecSuccess
+        SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
     }
 
     func read() throws -> Data {
@@ -196,17 +189,17 @@ private struct LocalKeychainItem: LocalCredentialSource {
     }
 }
 
-private enum AgyLogin {
-    static let keychain = LocalKeychainItem(service: "gemini", account: "antigravity")
+extension LocalLogin {
+    private static let mainKeychain = LocalKeychainItem(service: "gemini", account: "antigravity")
     // Installed-app OAuth client constants, also published in CLIProxyAPI.
     private static let clientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
     private static let clientSecret = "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"
 
-    static func renew(_ refreshToken: String, client: CPAQuotaClient) async throws -> LocalAccessToken {
+    func renew(_ refreshToken: String, _ client: CPAQuotaClient) async throws -> LocalAccessToken {
         var form = URLComponents()
         form.queryItems = [
-            URLQueryItem(name: "client_id", value: clientID),
-            URLQueryItem(name: "client_secret", value: clientSecret),
+            URLQueryItem(name: "client_id", value: Self.clientID),
+            URLQueryItem(name: "client_secret", value: Self.clientSecret),
             URLQueryItem(name: "grant_type", value: "refresh_token"),
             URLQueryItem(name: "refresh_token", value: refreshToken)
         ]
@@ -220,15 +213,12 @@ private enum AgyLogin {
         return LocalAccessToken(value: token, expiry: Date().addingTimeInterval(seconds))
     }
 
-    static func prepare(_ file: CPAAuthFile, token: String, client: CPAQuotaClient) async throws -> CPAAuthFile {
-        var account = file
-        if account.projectID == nil {
-            account.projectID = try await projectID(token: token, client: client)
-        }
-        return account
+    func prepare(token: String, client: CPAQuotaClient) async throws -> CPAAuthFile {
+        let project = try await projectID(token: token, client: client)
+        return CPAAuthFile(id: id, kind: kind, email: "", authIndex: "", projectID: project)
     }
 
-    private static func projectID(token: String, client: CPAQuotaClient) async throws -> String {
+    private func projectID(token: String, client: CPAQuotaClient) async throws -> String {
         let headers = ["Authorization": "Bearer \(token)", "Content-Type": "application/json",
                        "User-Agent": "antigravity/hub/2.23.0 darwin/arm64"]
         let body = #"{"metadata":{"ideType":"ANTIGRAVITY"}}"#

@@ -27,7 +27,7 @@ struct CPAQuotaClientValidationTests {
         #expect(account.id == "1")
         #expect(account.plan == "Plus 试用")
         #expect(account.cooldowns.first?.until == Date(timeIntervalSince1970: 1795367515 + 300))
-        #expect(buckets.map(\.window) == ["S", "1M"])
+        #expect(buckets.map(\.window) == ["S", "M"])
         #expect(buckets.map(\.remainingFraction) == [0.75, 1])
         #expect(buckets.map(\.resetTime) == [nil, Date(timeIntervalSince1970: 1796083200)])
         let failed = try #require(result.accounts.last)
@@ -137,6 +137,68 @@ struct CPAQuotaClientValidationTests {
         } catch {
             #expect(CPAQuotaClient.isCPAFailure(error))
         }
+    }
+
+    private func utcDate(_ year: Int, _ month: Int, _ day: Int) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar.date(from: DateComponents(year: year, month: month, day: day))!
+    }
+
+    @Test func exaBalanceSpillsPastMonthlyGrantToPermanentAndResetsNextMonth() {
+        let setAt = utcDate(2026, 11, 1)
+        let now = utcDate(2026, 12, 15)
+        let entries = [
+            ExaSpendEntry(ts: utcDate(2026, 11, 5), cost: 12),
+            ExaSpendEntry(ts: utcDate(2026, 12, 3), cost: 3)
+        ]
+        let balance = CPAQuotaClient.exaBalance(entries: entries, setAt: setAt, permanent: 10,
+                                                monthlyGrant: 10, now: now)
+        #expect(balance == ExaBalance(monthly: 7, permanent: 8))
+    }
+
+    @Test func exaBalanceCountsPreSetAtSpendAgainstGrantOnly() {
+        let setAt = utcDate(2026, 11, 20)
+        let now = utcDate(2026, 11, 30)
+        let entries = [
+            ExaSpendEntry(ts: utcDate(2026, 11, 10), cost: 8),
+            ExaSpendEntry(ts: utcDate(2026, 11, 25), cost: 5)
+        ]
+        let balance = CPAQuotaClient.exaBalance(entries: entries, setAt: setAt, permanent: 10,
+                                                monthlyGrant: 10, now: now)
+        #expect(balance == ExaBalance(monthly: 0, permanent: 7))
+    }
+
+    @Test func exaBalanceResetsMonthlyWhenANewMonthHasNoSpend() {
+        let setAt = utcDate(2026, 11, 1)
+        let now = utcDate(2026, 12, 1)
+        let entries = [ExaSpendEntry(ts: utcDate(2026, 11, 5), cost: 12)]
+        let balance = CPAQuotaClient.exaBalance(entries: entries, setAt: setAt, permanent: 10,
+                                                monthlyGrant: 10, now: now)
+        #expect(balance == ExaBalance(monthly: 10, permanent: 8))
+    }
+
+    @Test func exaSpentEntriesParsesLedgerAndSkipsBadLines() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("exa-ledger-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("exa-spend.jsonl")
+        try Data(#"""
+        {"ts":"2026-11-30T16:10:37+00:00","cost":0.004}
+        {"ts":"2026-11-30T16:11:00Z","cost":0.006}
+        not-json
+        {"ts":"bad","cost":1}
+        {"ts":"2026-11-30T16:12:00+00:00","cost":"0.002"}
+        """#.utf8).write(to: url)
+
+        let formatter = ISO8601DateFormatter()
+        let entries = CPAQuotaClient.exaSpentEntries(at: url)
+        #expect(entries == [
+            ExaSpendEntry(ts: formatter.date(from: "2026-11-30T16:10:37+00:00")!, cost: 0.004),
+            ExaSpendEntry(ts: formatter.date(from: "2026-11-30T16:11:00+00:00")!, cost: 0.006)
+        ])
+        #expect(CPAQuotaClient.exaSpentEntries(at: directory.appendingPathComponent("missing.jsonl")).isEmpty)
     }
 }
 

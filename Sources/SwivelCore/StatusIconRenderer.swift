@@ -26,9 +26,6 @@ enum MenuBarIconStyle: String, CaseIterable {
 
 /// Renders the menu-bar template icon for the user's chosen style.
 enum StatusIconRenderer {
-
-    /// Builds the template image (`isTemplate = true`) for `style`. macOS
-    /// tints template images to match the light/dark menu bar.
     static func makeTemplate(style: MenuBarIconStyle = .current) -> NSImage? {
         switch style {
         case .sync: return bundledImage("MenuBarSync", height: 16)
@@ -48,5 +45,4 @@ enum StatusIconRenderer {
         img.accessibilityDescription = "Swivel Sync"
         return img
     }
-
 }

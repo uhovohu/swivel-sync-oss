@@ -216,7 +216,7 @@ open "/Applications/Swivel Sync.app"
 
 **Gateway 用量统计规则**：
 
-- **数据来源**：完全离线读取本机 `~/.claude/projects` 目录下的 Claude Code 对话记录（`.jsonl` 及 `subagents/*.jsonl`），仅筛选最近 7 天内修改过的文件且 `entrypoint` 为 `claude-desktop` 的回复，汇总其 `input_tokens`、`output_tokens`、`cache_creation_input_tokens` 与 `cache_read_input_tokens`。不联网、不估算。
+- **数据来源**：离线读取 Claude 桌面版的网关用量账本（`Claude-3p/local-agent-mode-sessions/*/*/usage-ledger/*.ndjson`）。所有来源均计入，每个模型分别累加 `inputTokens`、`outputTokens`、`cacheReadTokens` 和 `cacheWriteTokens`。
 - **归属与时间范围**：根据 `gateway-history.json` 将每条记录归属到该时刻 Swivel 所切换的网关。官方模式期间及无切换历史之前的记录不计入任何网关。
   - **1d**：本机时区今日 00:00 至今的累计 Token 数。
   - **7d**：当前时刻往前推 7 天（168 小时）的累计 Token 数。
@@ -253,9 +253,9 @@ open "/Applications/Swivel Sync.app"
 
 ### Quick 组
 
-- Quick 组用于展示 Amazon Quick 的会话（`S`）与月度（`1M`）用量，目前需通过命令行 `--set-key quick` 配置（详见第 13 节），不在「CPA 设置」窗口中直接编辑。
+- Quick 组用于展示 Amazon Quick 的会话（`S`）与月度（`M`）用量，目前需通过命令行 `--set-key quick` 配置（详见第 13 节），不在「CPA 设置」窗口中直接编辑。
 - 在 CPA 页中，Quick 组排在所有 CPA 分组之后，标题保留配置时的原始大小写；底栏计数同步显示为 `N CPA · M Quick`。
-- 账号行复用 CPA 样式，显示套餐（如 `Plus 试用`）、`S` 与 `1M` 额度（即使已用为 0% 仍显示重置倒计时）；若会话处于冷却期，下方会显示 `冷却：会话 到 HH:mm（还有 N 分钟）`。
+- 账号行复用 CPA 样式，显示套餐（如 `Plus 试用`）、`S` 与 `M` 额度（即使已用为 0% 仍显示重置倒计时）；若会话处于冷却期，下方会显示 `冷却：会话 到 HH:mm（还有 N 分钟）`。
 - Quick 来源通过单次请求返回整组全部账号数据，因此点击组内任意账号行的刷新按钮都会刷新整个 Quick 组；冷却间隔为每组 3 分钟。当组内所有账号均关闭 **查询用量** 时，刷新会自动跳过该组。
 
 ---
@@ -264,7 +264,7 @@ open "/Applications/Swivel Sync.app"
 
 **API** 页分上下两块：上面是进度条区，显示按百分比计量的订阅额度（目前为 **OpenCode Go**）；下面是余额区，显示各服务商的 API 账户余额或赠额剩余。哪一块没有配置就整块不显示，两块都有时中间以分隔线隔开。
 
-- **OpenCode Go（进度条区）**：查询 `https://opencode.ai/inference/go/v1/usage`，每个条目显示 `5h`（5 小时窗口）、`7d`（每周，周一 00:00 UTC 重置）、`1M`（每月，续费日重置）三行，样式与 CPA 页订阅额度一致：进度条、已用百分比与重置倒计时。某个窗口被限流时，该行倒计时位置显示橙色「限流中」。密钥无效显示「密钥无效」，没有 Go 订阅或密钥不在覆盖范围显示「没有 Go 订阅，或密钥不在覆盖范围」。账户余额（credits）没有公开接口，不显示。
+- **OpenCode Go（进度条区）**：查询 `https://opencode.ai/inference/go/v1/usage`，每个条目显示 `5h`（5 小时窗口）、`7d`（每周，周一 00:00 UTC 重置）、`M`（每月，续费日重置）三行，样式与 CPA 页订阅额度一致：进度条、已用百分比与重置倒计时。某个窗口被限流时，该行倒计时位置显示橙色「限流中」。密钥无效显示「密钥无效」，没有 Go 订阅或密钥不在覆盖范围显示「没有 Go 订阅，或密钥不在覆盖范围」。账户余额（credits）没有公开接口，不显示。
 
 余额区标题行左侧为 **API 余额**，右侧显示所有已配置 API 中最旧的一次成功查询时间（无记录时显示 `—`）。
 
@@ -577,7 +577,7 @@ Claude 桌面版在首次打开某个账号的 Code 页面后才会生成对应�
 
 ### Gateway 分栏显示 `No usage in 7d` 或部分用量未计入
 
-- Gateway 统计仅读取最近 7 天内修改的 `~/.claude/projects` 本地对话记录中属于 Claude 桌面版（`claude-desktop`）的条目，且仅归属通过 Swivel Sync 切换网关之后的时段。
+- Gateway 统计读取 Claude 桌面版的本地用量账本，仅计入 Swivel Sync 切换历史中属于网关的时段。
 - 若您在 Swivel Sync 切换至某个网关后，又在软件外部修改了 `Claude-3p` 的模式或配置库，则自上次 Swivel 切换起产生的用量会被有意排除，不计入任何网关。
 
 ---

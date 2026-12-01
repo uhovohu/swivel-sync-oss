@@ -1,7 +1,3 @@
-// Re-export the system frameworks the public/internal API surfaces, so a
-// `@testable import SwivelCore` brings them along. This also lets the test
-// target avoid importing Foundation directly alongside swift-testing — which
-// triggers a cross-import overlay that isn't fully present in a Command Line
-// Tools-only toolchain.
+// Re-export frameworks for CLT-only tests, which lack the Foundation/Testing overlay.
 @_exported import Foundation
 @_exported import SwiftUI

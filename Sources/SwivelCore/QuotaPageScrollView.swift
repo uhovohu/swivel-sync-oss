@@ -12,9 +12,7 @@ struct QuotaPageScrollView<Content: View>: View {
     }
 
     var body: some View {
-        // Content that fits is laid out plainly, like the Claude page: an
-        // NSScrollView in a resizing popover nudges its content for a frame.
-        // Only content taller than the screen allows gets a scroll view.
+        // Avoid the one-frame shift of a resizing scroll view when the content already fits.
         CappedHeight(maximum: maximumHeight) {
             ViewThatFits(in: .vertical) {
                 content
@@ -35,7 +33,6 @@ private struct CappedHeight: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews[0].place(at: bounds.origin, anchor: .topLeading,
-                          proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+        subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }

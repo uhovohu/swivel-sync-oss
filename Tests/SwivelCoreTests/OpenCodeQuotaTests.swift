@@ -17,7 +17,7 @@ struct OpenCodeQuotaTests {
         #expect(result.subscriptionWindows == [
             CPAQuotaBucket(window: "5h", remainingFraction: 0.75, resetTime: rolling),
             CPAQuotaBucket(window: "7d", remainingFraction: 0.5, resetTime: weekly),
-            CPAQuotaBucket(window: "1M", remainingFraction: 1, resetTime: monthly)
+            CPAQuotaBucket(window: "M", remainingFraction: 1, resetTime: monthly)
         ])
     }
 
