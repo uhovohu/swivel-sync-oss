@@ -204,4 +204,37 @@ struct ClaudeUsageCommandTests {
         assert not notifications
         """)
     }
+
+    @Test func cpaOutputDisplaysOpenCodeGoWithStandardWindowLabels() throws {
+        try python("""
+        now = datetime(2026, 10, 1, 0, 0, tzinfo=timezone.utc)
+        sources = [{"id": "cpa-1", "name": "Main CPA"}]
+        data = {
+            "cpaLists": {"cpa-1": {"accounts": [
+                {"id": "Personal.json", "kind": "opencode-go", "email": "Personal"}
+            ]}},
+            "records": {"cpa/cpa-1/Personal.json": {
+                "fetchedAt": "2026-10-01T00:00:00Z",
+                "groups": [{"name": "OpenCode Go", "buckets": [
+                    {"window": "monthly", "remainingFraction": 1, "resetTime": "2026-10-31T00:00:00Z"},
+                    {"window": "five_hour", "remainingFraction": 0, "resetTime": "2026-10-01T03:00:00Z"},
+                    {"window": "weekly", "remainingFraction": 0.5, "resetTime": "2026-10-08T00:00:00Z"}
+                ]}]
+            }}
+        }
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            g["subscription_output"](data, sources, now, "cpa")
+        lines = output.getvalue().splitlines()
+        assert lines == [
+            "CPA 用量（已用）",
+            "",
+            "Main CPA",
+            "  OpenCode  Personal  刚刚",
+            "    5h     100%  重置 3h",
+            "    7d      50%  重置 7d",
+            "    M        0%  重置 30d"], lines
+        assert not notifications
+        """)
+    }
 }

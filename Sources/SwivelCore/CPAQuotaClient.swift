@@ -296,7 +296,7 @@ final class CPAQuotaClient: @unchecked Sendable {
     /// Parses the account list independently of transport, including CLI-only cooldowns.
     func parseAuthFiles(_ json: [String: Any]) throws -> [CPAAuthFile] {
         guard let files = json["files"] as? [[String: Any]] else { throw QueryError.invalidResponse }
-        let rank = ["codex": 0, "antigravity": 1, "gemini-web2api": 2, "claude": 3, "xai": 4]
+        let rank = ["codex": 0, "antigravity": 1, "gemini-web2api": 2, "claude": 3, "xai": 4, "opencode-go": 5]
         return files.enumerated().compactMap { index, file -> CPAAuthFile? in
             if file["disabled"] as? Bool == true { return nil }
             let scopes = [file, file["metadata"] as? [String: Any] ?? [:], file["attributes"] as? [String: Any] ?? [:]]
@@ -328,17 +328,20 @@ final class CPAQuotaClient: @unchecked Sendable {
                           let until = date(cooldown["retry_at"]) else { return nil }
                     return CPACooldown(model: model, until: until)
                 })
-        }.sorted { rank[$0.kind, default: 5] < rank[$1.kind, default: 5] }
+        }.sorted { rank[$0.kind, default: 6] < rank[$1.kind, default: 6] }
     }
 
-    /// One account's quota, through the CPA's api-call forwarder.
+    /// One account's quota, through the CPA's api-call forwarder or quota endpoint.
     func fetchQuota(source: CPASource, secret: String, file: CPAAuthFile) async throws -> CPAQuotaData {
         guard !file.authIndex.isEmpty else { throw QueryError.invalidResponse }
-        if file.kind == "gemini-web2api" {
+        if file.kind == "gemini-web2api" || file.kind == "opencode-go" {
             do {
+                if file.kind == "opencode-go" {
+                    return try await genericQuota(source: source, secret: secret, file: file)
+                }
                 return try await pluginQuota(source: source, secret: secret, file: file)
             } catch QueryError.http(404, true) {
-                // Optional plugin endpoints may be absent while the CPA's
+                // Optional plugin / generic quota endpoints may be absent while the CPA's
                 // ordinary account forwarding remains fully functional.
                 throw QueryError.unsupportedKind
             }
@@ -826,6 +829,22 @@ final class CPAQuotaClient: @unchecked Sendable {
         }).flatMap({ string($0["id"]) }) else { throw QueryError.unsupportedKind }
         let path = "/v0/management/plugins/" + (id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id) + "/quota"
         let json = try await postCPA(source, secret: secret, path: path, payload: ["auth_index": file.authIndex])
+        return try parseNormalizedQuota(json)
+    }
+
+    /// An account whose quota uses CPA's generic quota endpoint (OpenCode Go):
+    /// `POST /v0/management/quota/fetch` with the account's `auth_index`.
+    private func genericQuota(source: CPASource, secret: String, file: CPAAuthFile) async throws -> CPAQuotaData {
+        let json = try await postCPA(source, secret: secret, path: "/v0/management/quota/fetch",
+                                     payload: ["auth_index": file.authIndex])
+        var quota = try parseNormalizedQuota(json)
+        // OpenCode Go's usage endpoint returns no tier name.
+        quota.plan = quota.plan ?? "Go"
+        return quota
+    }
+
+    /// Parses normalized CPA plugin/generic quota responses (`groups[].buckets[]`).
+    private func parseNormalizedQuota(_ json: [String: Any]) throws -> CPAQuotaData {
         var groups: [CPAQuotaGroup] = []
         for (index, rawGroup) in (json["groups"] as? [[String: Any]] ?? []).enumerated() {
             let name = string(rawGroup["displayName"] ?? rawGroup["display_name"]) ?? "Quota Group \(index + 1)"
@@ -833,8 +852,9 @@ final class CPAQuotaClient: @unchecked Sendable {
                 guard let fraction = fraction(raw["remainingFraction"] ?? raw["remaining_fraction"]) else { return nil }
                 let window: String
                 switch string(raw["window"])?.lowercased() {
-                case "current": window = "five_hour"
+                case "current", "rolling": window = "five_hour"
                 case "weekly", "week": window = "weekly"
+                case "monthly", "month": window = "monthly"
                 case let other: window = other ?? ""
                 }
                 return CPAQuotaBucket(window: window, remainingFraction: fraction,
@@ -874,6 +894,7 @@ final class CPAQuotaClient: @unchecked Sendable {
     }
 
     private func postCPA(_ source: CPASource, secret: String, path: String, payload: [String: Any]) async throws -> [String: Any] {
+        guard !secret.isEmpty else { throw QueryError.missingSecret }
         var request = URLRequest(url: try endpoint(source.baseURL, path: path), timeoutInterval: 30)
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)

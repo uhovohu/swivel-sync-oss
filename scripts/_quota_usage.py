@@ -11,11 +11,11 @@ from pathlib import Path
 
 ROOT = Path.home() / "Library/Application Support/Swivel"
 APP = "Swivel Sync.app/Contents/MacOS/Swivel"
-SERVICES = {"codex": "Codex", "antigravity": "Antigravity", "gemini-web2api": "Gemini Web", "claude": "Claude", "xai": "xAI", "quick": "Quick"}
+SERVICES = {"codex": "Codex", "antigravity": "Antigravity", "gemini-web2api": "Gemini Web", "claude": "Claude", "xai": "xAI", "opencode-go": "OpenCode", "quick": "Quick"}
 API_SERVICES = {"ollama": "Ollama", "openAI": "OpenAI", "claudeGrant": "Claude", "deepseek": "DeepSeek", "gemini": "Gemini",
                 "exa": "Exa", "parallel": "Parallel", "opencode": "OpenCode Go"}
 WINDOWS = {"five_hour": "5h", "weekly": "7d", "seven_day": "7d", "seven_day_fable": "Fable", "monthly": "M"}
-RANKS = {"five_hour": 0, "weekly": 1, "seven_day": 1, "seven_day_fable": 2}
+RANKS = {"five_hour": 0, "weekly": 1, "seven_day": 1, "seven_day_fable": 2, "monthly": 3}
 
 
 def parse(value):
@@ -217,7 +217,7 @@ def subscription_output(data, sources, now, kind, quick_sources=()):
             for group in record.get("groups") or []:
                 buckets = group.get("buckets") or []
                 if kind in SERVICES:
-                    buckets = sorted(buckets, key=lambda b: RANKS.get(b.get("window"), 3))
+                    buckets = sorted(buckets, key=lambda b: RANKS.get(b.get("window"), 4))
                 for bucket in buckets:
                     window = bucket.get("window", "")
                     label = WINDOWS.get(window, window) if kind in SERVICES else window

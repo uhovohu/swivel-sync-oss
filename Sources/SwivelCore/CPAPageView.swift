@@ -134,7 +134,10 @@ struct CPAAccountView: View {
     private var collapsed: Bool { CollapsedIDs.contains(collapsedRaw, collapseKey) }
     private var isAntigravity: Bool { account.kind.lowercased() == "antigravity" }
     private var isQuick: Bool { account.kind == "quick" }
-    private var showsResetAtZero: Bool { isQuick || account.kind == "opencode" }
+    private var showsResetAtZero: Bool {
+        let kind = account.kind.lowercased()
+        return isQuick || kind == "opencode" || kind == "opencode-go"
+    }
     private var serviceName: String {
         switch account.kind.lowercased() {
         case "codex": return "Codex"
@@ -143,7 +146,7 @@ struct CPAAccountView: View {
         case "xai": return "xAI"
         case "gemini-web2api": return "Gemini Web"
         case "quick": return "Quick"
-        case "opencode": return "OpenCode"
+        case "opencode", "opencode-go": return "OpenCode"
         default: return account.kind
         }
     }
@@ -287,13 +290,13 @@ struct CPAAccountView: View {
     }
 
     private var usesStandardWindows: Bool {
-        ["codex", "antigravity", "gemini-web2api", "claude", "xai"].contains(account.kind.lowercased())
+        ["codex", "antigravity", "gemini-web2api", "claude", "xai", "opencode-go"].contains(account.kind.lowercased())
     }
 
     private func orderedBuckets(_ buckets: [CPAQuotaBucket]) -> [CPAQuotaBucket] {
         guard usesStandardWindows else { return buckets }
-        let rank = ["five_hour": 0, "weekly": 1, "seven_day": 1, "seven_day_fable": 2]
-        return buckets.sorted { rank[$0.window, default: 3] < rank[$1.window, default: 3] }
+        let rank = ["five_hour": 0, "weekly": 1, "seven_day": 1, "seven_day_fable": 2, "monthly": 3]
+        return buckets.sorted { rank[$0.window, default: 4] < rank[$1.window, default: 4] }
     }
 
     private func label(_ window: String) -> String {

@@ -59,6 +59,68 @@ struct CPAQuotaClientValidationTests {
         #expect(numeric.projectID == "17")
     }
 
+    @Test func parseAuthFilesRecognizesOpenCodeGoAfterXAI() throws {
+        let json = try #require(JSONSerialization.jsonObject(with: Data(#"""
+        {"files":[
+          {"name":"other.json","type":"custom","email":"other@fake.invalid","auth_index":"idx-other"},
+          {"name":"Personal.json","type":"opencode-go","label":"Personal","auth_index":"idx-ocgo-1"},
+          {"name":"grok.json","type":"xai","email":"grok@fake.invalid","auth_index":"idx-xai"},
+          {"name":"Work.json","provider":"opencode-go","email":"Work","auth_index":"idx-ocgo-2"}
+        ]}
+        """#.utf8)) as? [String: Any])
+        let accounts = try client().parseAuthFiles(json)
+        #expect(accounts.map(\.kind) == ["xai", "opencode-go", "opencode-go", "custom"])
+        let personal = try #require(accounts.first(where: { $0.id == "Personal.json" }))
+        #expect(personal.email == "Personal")
+        #expect(personal.authIndex == "idx-ocgo-1")
+        let work = try #require(accounts.first(where: { $0.id == "Work.json" }))
+        #expect(work.email == "Work")
+        #expect(work.authIndex == "idx-ocgo-2")
+    }
+
+    @Test func genericQuotaParsesOpenCodeGoWindowsIncludingRateLimited() async throws {
+        let quota = try await client().fetchQuota(
+            source: source("opencode-go"), secret: "fixture", file: account("opencode-go"))
+        let formatter = ISO8601DateFormatter()
+        let rolling = try #require(formatter.date(from: "2026-10-01T00:00:00Z"))
+        let weekly = try #require(formatter.date(from: "2026-10-07T00:00:00Z"))
+        let monthly = try #require(formatter.date(from: "2026-11-01T00:00:00Z"))
+
+        #expect(quota.plan == "Go")
+        #expect(quota.groups == [
+            CPAQuotaGroup(name: "OpenCode Go", buckets: [
+                CPAQuotaBucket(window: "five_hour", remainingFraction: 0, resetTime: rolling),
+                CPAQuotaBucket(window: "weekly", remainingFraction: 0.5, resetTime: weekly),
+                CPAQuotaBucket(window: "monthly", remainingFraction: 1, resetTime: monthly)
+            ])
+        ])
+    }
+
+    @Test func genericQuota404DoesNotTripCPACircuitBreaker() async throws {
+        let client = client()
+        let source = source("fetch-404")
+        do {
+            _ = try await client.fetchQuota(source: source, secret: "fixture", file: account("opencode-go"))
+            Issue.record("A missing generic quota endpoint must fail the account query")
+        } catch {
+            #expect(!CPAQuotaClient.isCPAFailure(error))
+            #expect(error.localizedDescription == "暂不支持查询这类账号的额度")
+        }
+        let codex = try await client.fetchQuota(source: source, secret: "fixture", file: account("codex"))
+        #expect(!codex.groups.isEmpty)
+    }
+
+    @Test(arguments: ["401", "403", "connection"])
+    func genericQuotaAuthAndConnectionErrorsTripCPACircuitBreaker(_ error: String) async {
+        do {
+            _ = try await client().fetchQuota(
+                source: source("fetch-\(error)"), secret: "fixture", file: account("opencode-go"))
+            Issue.record("The fixture must fail at the generic quota endpoint")
+        } catch {
+            #expect(CPAQuotaClient.isCPAFailure(error))
+        }
+    }
+
     @Test(arguments: ["true", "false"])
     func booleanQuotaFieldsDoNotBecomeNumbersDatesOrPlan(_ value: String) async throws {
         let quota = try await client().fetchQuota(
@@ -213,9 +275,11 @@ private final class CPAValidationURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         let isQuota = url.path.hasSuffix("/quota")
+        let isGenericQuota = url.path == "/v0/management/quota/fetch"
         let isErrorEndpoint = url.path.hasSuffix("/auth-files")
             || (host.hasPrefix("list-") && url.path.hasSuffix("/plugins"))
             || (host.hasPrefix("quota-") && isQuota)
+            || (host.hasPrefix("fetch-") && isGenericQuota)
             || (host.hasPrefix("forward-") && url.path.hasSuffix("/api-call"))
         if isErrorEndpoint && host.contains("connection") {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
@@ -224,7 +288,20 @@ private final class CPAValidationURLProtocol: URLProtocol, @unchecked Sendable {
         let status = isErrorEndpoint
             ? ([401, 403, 404].first(where: { host.contains(String($0)) }) ?? 200) : 200
         let body: String
-        if host == "quick.invalid" {
+        if isGenericQuota && status == 200 {
+            #expect(request.httpMethod == "POST")
+            #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture")
+            let payloadData = Self.bodyData(from: request)
+            let payload = payloadData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            #expect(payload?["auth_index"] as? String == "fixture")
+            body = #"""
+            {"groups":[{"displayName":"OpenCode Go","buckets":[
+              {"window":"rolling","remainingFraction":0,"resetTime":"2026-10-01T00:00:00Z"},
+              {"window":"weekly","remainingFraction":0.5,"resetTime":"2026-10-07T00:00:00Z"},
+              {"window":"monthly","remainingFraction":1,"resetTime":"2026-11-01T00:00:00Z"}
+            ]}]}
+            """#
+        } else if host == "quick.invalid" {
             #expect(url.absoluteString == "https://quick.invalid/query/?scope=all")
             #expect(request.httpMethod == "GET")
             #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture")
@@ -265,4 +342,19 @@ private final class CPAValidationURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+
+    private static func bodyData(from request: URLRequest) -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
 }
