@@ -143,13 +143,14 @@ struct ClaudeUsageCommandTests {
         """)
     }
 
-    @Test func apiOutputDisplaysOpenCodeWindowsBeforeBalances() throws {
+    @Test func apiOutputDisplaysSubscriptionsBeforeBalances() throws {
         try python("""
         now = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
         sources = [
             {"id": "deep", "kind": "deepseek", "name": "Balance"},
             {"id": "go", "kind": "opencode", "name": "Go Account"},
-            {"id": "bad", "kind": "opencode", "name": "Invalid Account"}]
+            {"id": "bad", "kind": "opencode", "name": "Invalid Account"},
+            {"id": "relay", "kind": "deeprelay", "name": "Relay Account"}]
         reset = "2026-11-29T15:00:00Z"
         data = {"apiServiceOrder": ["deepseek", "opencode"], "records": {
             "api/deep": {"balance": 10, "fetchedAt": "2026-11-29T12:00:00Z"},
@@ -162,7 +163,12 @@ struct ClaudeUsageCommandTests {
                 "cooldowns": [
                     {"model": "5h", "until": reset},
                     {"model": "7d", "until": "2026-11-29T11:00:00Z"}]},
-            "api/bad": {"error": "密钥无效"}}}
+            "api/bad": {"error": "密钥无效"},
+            "api/relay": {
+                "plan": "Base", "balance": 0, "fetchedAt": "2026-11-29T12:00:00Z",
+                "subscriptionWindows": [
+                    {"window": "weekly", "remainingFraction": 0.98460848, "resetTime": "2026-12-06T12:00:00Z"},
+                    {"window": "monthly", "remainingFraction": 0.99615212, "resetTime": "2026-12-29T12:00:00Z"}]}}}
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             g["api_output"](data, sources, now)
@@ -175,6 +181,11 @@ struct ClaudeUsageCommandTests {
             "    M        0%  重置 30d",
             "  Invalid Account  尚未查询",
             "    上次查询失败：密钥无效",
+            "",
+            "DeepRelay",
+            "  Base  Relay Account  刚刚",
+            "    7d       2%  重置 7d",
+            "    M        0%  重置 30d",
             "",
             "API 余额",
             "",

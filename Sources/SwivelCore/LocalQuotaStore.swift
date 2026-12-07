@@ -10,6 +10,9 @@ final class LocalQuotaStore: ObservableObject {
     @Published private var tasks: [String: Task<Void, Never>] = [:]
     private let manager: ProfileManager
     private let records: QuotaRecordStore
+    /// Read on every use: agy-account adds and removes account homes at any time.
+    private let loginProvider: () -> [LocalLogin]
+    private var logins: [LocalLogin] { loginProvider() }
     private let client = CPAQuotaClient()
     private var recordsObserver: AnyCancellable?
     private var sessions: [String: Session] = [:]
@@ -26,11 +29,18 @@ final class LocalQuotaStore: ObservableObject {
         }
     }
 
-    init(manager: ProfileManager, records: QuotaRecordStore = .shared) {
+    init(manager: ProfileManager, records: QuotaRecordStore = .shared, logins: [LocalLogin]? = nil) {
         self.manager = manager
         self.records = records
-        let knownIDs = Set(LocalLogin.registry.map(\.id))
-        selections = manager.localLogins().filter { knownIDs.contains($0.id) }
+        self.loginProvider = logins.map { fixed in { fixed } } ?? { LocalLogin.registry }
+        let knownIDs = Set(loginProvider().map(\.id))
+        let saved = manager.localLogins()
+        let withoutMain = saved.filter { $0.id != "agy" }
+        selections = withoutMain.filter { knownIDs.contains($0.id) }
+        if withoutMain.count != saved.count {
+            try? manager.saveLocalLogins(selections)
+        }
+        records.remove(QuotaRecordStore.localKey("agy"))
         recordsObserver = records.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
@@ -38,10 +48,7 @@ final class LocalQuotaStore: ObservableObject {
 
     var accounts: [CPAAccountQuota] {
         selections.map {
-            var account = records.account(QuotaRecordStore.localKey($0.id), id: $0.id, kind: $0.kind, label: $0.email ?? "")
-            // The main login is the one the desktop app shares; account homes have a ":" id.
-            if !$0.id.contains(":") { account.hoverNote = "主登录" }
-            return account
+            records.account(QuotaRecordStore.localKey($0.id), id: $0.id, kind: $0.kind, label: $0.email ?? "")
         }
     }
 
@@ -56,11 +63,10 @@ final class LocalQuotaStore: ObservableObject {
     /// anything would otherwise freeze the menu until it's answered.
     func discover() {
         guard !isAuthorizing else { return }
+        let logins = logins
         Task {
             detected = await Task.detached {
-                Dictionary(uniqueKeysWithValues: LocalLogin.registry.filter { $0.isPresent() }.map {
-                    ($0.id, (try? $0.read())?.email)
-                })
+                LocalLoginDiscovery.detect(logins)
             }.value
         }
     }
@@ -76,9 +82,18 @@ final class LocalQuotaStore: ObservableObject {
 
     func disable(_ id: String) throws {
         try save(selections.filter { $0.id != id })
+        forget(id)
+    }
+
+    /// Drop credentials and stop work that could write results for an old login.
+    func forget(_ id: String) {
         tasks.removeValue(forKey: id)?.cancel()
         sessions[id] = nil
         finishSweepIfIdle()
+    }
+
+    func removeRecords(for id: String) {
+        records.remove(QuotaRecordStore.localKey(id))
     }
 
     private func selection(_ login: LocalLogin, email: String?) -> LocalLoginSelection {
@@ -103,11 +118,17 @@ final class LocalQuotaStore: ObservableObject {
         return started
     }
 
-    func refresh(_ id: String) -> Bool {
+    @discardableResult
+    func refresh(_ id: String) -> Bool { refresh(id, forcing: false) }
+
+    @discardableResult
+    func refreshNow(_ id: String) -> Bool { refresh(id, forcing: true) }
+
+    private func refresh(_ id: String, forcing: Bool) -> Bool {
         let key = QuotaRecordStore.localKey(id)
-        guard isEnabled(id), tasks[id] == nil, records.isDue(key),
+        guard isEnabled(id), tasks[id] == nil, forcing || records.isDue(key),
               !isAuthorizing || sessions[id] != nil,
-              let login = LocalLogin.registry.first(where: { $0.id == id }) else { return false }
+              let login = logins.first(where: { $0.id == id }) else { return false }
         tasks[id] = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
             await self.query(login, key: key)
@@ -170,5 +191,13 @@ final class LocalQuotaStore: ObservableObject {
         guard sweepRequested, tasks.isEmpty else { return }
         sweepRequested = false
         records.mutate { $0.completeSweep(.local) }
+    }
+}
+
+enum LocalLoginDiscovery {
+    static func detect(_ logins: [LocalLogin]) -> [String: String?] {
+        Dictionary(uniqueKeysWithValues: logins.filter { $0.isPresent() }.map { login -> (String, String?) in
+            (login.id, (try? login.read())?.email)
+        })
     }
 }

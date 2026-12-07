@@ -13,7 +13,7 @@ ROOT = Path.home() / "Library/Application Support/Swivel"
 APP = "Swivel Sync.app/Contents/MacOS/Swivel"
 SERVICES = {"codex": "Codex", "antigravity": "Antigravity", "gemini-web2api": "Gemini Web", "claude": "Claude", "xai": "xAI", "opencode-go": "OpenCode", "quick": "Quick"}
 API_SERVICES = {"ollama": "Ollama", "openAI": "OpenAI", "claudeGrant": "Claude", "deepseek": "DeepSeek", "gemini": "Gemini",
-                "exa": "Exa", "parallel": "Parallel", "opencode": "OpenCode Go"}
+                "exa": "Exa", "parallel": "Parallel", "opencode": "OpenCode Go", "deeprelay": "DeepRelay"}
 WINDOWS = {"five_hour": "5h", "weekly": "7d", "seven_day": "7d", "seven_day_fable": "Fable", "monthly": "M"}
 RANKS = {"five_hour": 0, "weekly": 1, "seven_day": 1, "seven_day_fable": 2, "monthly": 3}
 
@@ -250,13 +250,14 @@ def api_amount(balance, allowance, currency):
     return amount
 
 
-def opencode_output(accounts, records, now):
-    service = API_SERVICES["opencode"]
+def api_subscription_output(accounts, records, now, kind):
+    service = API_SERVICES[kind]
     print(service)
     for source in accounts:
         record = records.get("api/" + source["id"], {})
         name = clean(source.get("name") or service) or service
-        print(f"  {name}  {ago(record.get('fetchedAt'), now)}")
+        plan = f"{clean(record['plan'])}  " if kind == "deeprelay" and record.get("plan") else ""
+        print(f"  {plan}{name}  {ago(record.get('fetchedAt'), now)}")
         if record.get("error"):
             print(f"    上次查询失败：{clean(record['error'])}")
             continue
@@ -265,8 +266,10 @@ def opencode_output(accounts, records, now):
             date = parse(cooldown.get("until"))
             if date and date > now:
                 limited.add(cooldown.get("model"))
-        rows = [quota_row(bucket.get("window", ""), bucket, now)
-                for bucket in record.get("subscriptionWindows") or []]
+        rows = []
+        for bucket in record.get("subscriptionWindows") or []:
+            window = bucket.get("window", "")
+            rows.append(quota_row(WINDOWS.get(window, window), bucket, now))
         print_quota_rows(rows, limited)
 
 
@@ -278,9 +281,16 @@ def api_output(data, sources, now):
     groups = {}
     for source in sources:
         groups.setdefault(source.get("kind", ""), []).append(source)
-    opencode = groups.pop("opencode", [])
-    if opencode:
-        opencode_output(opencode, records, now)
+    subscriptions = False
+    for kind in ("opencode", "deeprelay"):
+        accounts = groups.pop(kind, [])
+        if not accounts:
+            continue
+        if subscriptions:
+            print()
+        api_subscription_output(accounts, records, now, kind)
+        subscriptions = True
+    if subscriptions:
         if not groups:
             return
         print()

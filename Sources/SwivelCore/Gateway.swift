@@ -2,7 +2,7 @@ import Foundation
 
 /// A third-party inference gateway Claude Desktop can use in place of the
 /// official service. Stored in state.json ("gateways"); the key lives in the
-/// Swivel Keychain item under the gateway's id.
+/// Swivel secrets file under the gateway's id.
 struct Gateway: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var name: String

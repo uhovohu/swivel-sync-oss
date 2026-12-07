@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 struct LocalLoginSelection: Codable {
     let id: String
@@ -18,40 +17,63 @@ struct LocalLogin: Identifiable, Sendable {
     let isPresent: @Sendable () -> Bool
     let read: @Sendable () throws -> LocalOAuthCredential
 
-    /// The main agy login, then one per account home made by `agy-account`.
+    /// One entry per account home made by `agy-account`.
     static var registry: [LocalLogin] {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return [agy(id: "agy", name: "Antigravity CLI（agy）", keychain: mainKeychain)]
-            + agyHomes(in: home.appendingPathComponent(".agy-homes")).map { name, dir in
-                agy(id: "agy:\(name)", name: "Antigravity CLI（agy-\(name)）", keychain: HomeKeychainItem(home: dir))
-            }
+        return agyHomes(in: SwivelDirMigration.agyHomesRoot(in: home)).map { name, dir in
+            agy(id: "agy:\(name)", name: "Antigravity CLI（agy-\(name)）",
+                AgyLoginSource(home: dir, keychain: HomeKeychainItem(home: dir)))
+        }
     }
 
-    /// Account homes: folders holding their own login keychain.
+    /// Account homes: folders holding their own login keychain or agy's login file.
     static func agyHomes(in root: URL) -> [(name: String, dir: URL)] {
         let dirs = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+        let markers = ["Library/Keychains/login.keychain-db", AgyLoginSource.filePath]
         return dirs
-            .filter { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Library/Keychains/login.keychain-db").path) }
+            .filter { dir in markers.contains { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) } }
             .map { ($0.lastPathComponent, $0) }
             .sorted { $0.name < $1.name }
     }
 
-    private static func agy(id: String, name: String, keychain: some LocalCredentialSource) -> LocalLogin {
+    private static func agy(id: String, name: String, _ source: AgyLoginSource) -> LocalLogin {
         LocalLogin(id: id, name: name, kind: "antigravity",
-                   isPresent: { keychain.isPresent() },
-                   read: { try LocalOAuthCredential.decode(keychain.read()) })
+                   isPresent: { source.isPresent() },
+                   read: { try source.read() })
     }
 
     /// The page's group title for a login kind.
     static func toolName(_ kind: String) -> String { kind == "antigravity" ? "AGY" : kind.uppercased() }
 }
 
-private protocol LocalCredentialSource: Sendable {
+protocol LocalCredentialSource: Sendable {
     func isPresent() -> Bool
     func read() throws -> Data
 }
 
-/// agy's login in an account home's own keychain. agy reaches it through
+/// agy's login for one home. Newer agy keeps it in a file under that home,
+/// older agy in the keychain item gemini/antigravity. The file wins; the
+/// keychain is touched only when there's no file. A file that's there but
+/// won't parse is an error, never a reason to fall back.
+struct AgyLoginSource: Sendable {
+    static let filePath = ".gemini/antigravity-cli/antigravity-oauth-token"
+    let home: URL
+    let keychain: any LocalCredentialSource
+
+    private var file: URL { home.appendingPathComponent(Self.filePath) }
+    private var hasFile: Bool { FileManager.default.fileExists(atPath: file.path) }
+
+    func isPresent() -> Bool { hasFile || keychain.isPresent() }
+
+    func read() throws -> LocalOAuthCredential {
+        guard hasFile else { return try LocalOAuthCredential.decode(keychain.read()) }
+        let data: Data
+        do { data = try Data(contentsOf: file) } catch { throw LocalLoginError.unreadableFile(file.path) }
+        do { return try LocalOAuthCredential.decode(data) } catch { throw LocalLoginError.invalidFile(file.path) }
+    }
+}
+
+/// Older agy's login in an account home's own keychain. agy reaches it through
 /// `/usr/bin/security`, which follows $HOME, so Swivel does the same: the
 /// item trusts that tool, so reading it never prompts. The keychain's
 /// password is empty and macOS locks it on every restart, so each read
@@ -162,35 +184,7 @@ struct LocalOAuthCredential: Decodable, Sendable {
     }
 }
 
-private struct LocalKeychainItem: LocalCredentialSource {
-    let service: String
-    let account: String
-
-    private var query: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account,
-         kSecMatchLimit as String: kSecMatchLimitOne]
-    }
-
-    func isPresent() -> Bool {
-        SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
-    }
-
-    func read() throws -> Data {
-        var request = query
-        request[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw LocalLoginError.keychain(status)
-        }
-        return data
-    }
-}
-
 extension LocalLogin {
-    private static let mainKeychain = LocalKeychainItem(service: "gemini", account: "antigravity")
     // Installed-app OAuth client constants, also published in CLIProxyAPI.
     private static let clientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
     private static let clientSecret = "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"
@@ -214,11 +208,28 @@ extension LocalLogin {
     }
 
     func prepare(token: String, client: CPAQuotaClient) async throws -> CPAAuthFile {
-        let project = try await projectID(token: token, client: client)
-        return CPAAuthFile(id: id, kind: kind, email: "", authIndex: "", projectID: project)
+        let prepared = try await projectID(token: token, client: client)
+        return CPAAuthFile(id: id, kind: kind, email: "", authIndex: "",
+                           planType: prepared.plan, projectID: prepared.project)
     }
 
-    private func projectID(token: String, client: CPAQuotaClient) async throws -> String {
+    static func agyPlan(_ reply: [String: Any]) -> String? {
+        for key in ["paidTier", "currentTier"] {
+            guard let tier = reply[key] as? [String: Any] else { continue }
+            let id = tier["id"] as? String
+            let name = (tier["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let searchable = [id, name].compactMap { $0 }.joined(separator: " ").lowercased()
+            if searchable.contains("ultra") { return "Ultra" }
+            if searchable.contains("pro") { return "Pro" }
+            if id?.lowercased().contains("free") == true { return "Free" }
+            if let name, !name.isEmpty {
+                return name.hasPrefix("Google AI ") ? String(name.dropFirst("Google AI ".count)) : name
+            }
+        }
+        return nil
+    }
+
+    private func projectID(token: String, client: CPAQuotaClient) async throws -> (project: String, plan: String?) {
         let headers = ["Authorization": "Bearer \(token)", "Content-Type": "application/json",
                        "User-Agent": "antigravity/hub/2.23.0 darwin/arm64"]
         let body = #"{"metadata":{"ideType":"ANTIGRAVITY"}}"#
@@ -232,7 +243,7 @@ extension LocalLogin {
                 let project = (raw as? String ?? (raw as? [String: Any])?["id"] as? String)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 guard let project, !project.isEmpty else { throw LocalLoginError.missingProject }
-                return project
+                return (project, Self.agyPlan(reply))
             } catch {
                 try Task.checkCancellation()
                 lastError = error
@@ -243,7 +254,8 @@ extension LocalLogin {
 }
 
 private enum LocalLoginError: LocalizedError {
-    case keychain(OSStatus)
+    case unreadableFile(String)
+    case invalidFile(String)
     case homeKeychain(String)
     case homeKeychainLocked(String)
     case invalidCredential
@@ -252,9 +264,10 @@ private enum LocalLoginError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .keychain(let status): return "无法读取 CLI 登录的钥匙串条目（错误 \(status)）。"
         case .homeKeychain(let name): return "agy-\(name) 没有登录，请运行 agy-\(name) 登录。"
         case .homeKeychainLocked(let name): return "agy-\(name) 的钥匙串锁着、没解开，稍后再刷新。"
+        case .unreadableFile(let path): return "无法读取 agy 登录文件：\(path)。"
+        case .invalidFile(let path): return "agy 登录文件格式不正确，无法解析：\(path)。"
         case .invalidCredential: return "CLI 登录的凭证格式不正确。"
         case .invalidRefresh: return "OAuth 续期响应缺少有效的令牌或到期时间。"
         case .missingProject: return "Antigravity 登录未返回项目 ID。"

@@ -22,9 +22,11 @@ enum APIKind: String, Codable, CaseIterable, Sendable {
     case exa
     case parallel
     case opencode
+    case deeprelay
 
     var requiresSecret: Bool { self != .gemini && self != .exa && self != .parallel }
     var supportsCPABilling: Bool { self == .openAI || self == .claudeGrant || self == .gemini }
+    var isSubscription: Bool { self == .opencode || self == .deeprelay }
     /// Balance the user enters by hand and spends down locally or from CPA billing.
     var usesEnteredBalance: Bool { self == .gemini || self == .exa }
     /// A hand-entered expiry date (lasting the whole day) applies.
@@ -40,6 +42,7 @@ enum APIKind: String, Codable, CaseIterable, Sendable {
         case .exa: return "Exa"
         case .parallel: return "Parallel"
         case .opencode: return "OpenCode Go"
+        case .deeprelay: return "DeepRelay"
         }
     }
 }
@@ -180,9 +183,10 @@ struct APIBalance: Sendable {
     var allowance: Double? = nil
     var expiresAt: Date? = nil
     var permanentBalance: Double? = nil
+    var plan: String? = nil
     var error: String? = nil
     var cpaCost: Double? = nil
-    /// OpenCode Go's rolling/weekly/monthly windows, shown as progress bars.
+    /// OpenCode Go or DeepRelay subscription windows, shown as progress bars.
     var subscriptionWindows: [CPAQuotaBucket] = []
     var cooldowns: [CPACooldown] = []
 }
@@ -403,6 +407,8 @@ final class CPAQuotaClient: @unchecked Sendable {
                 return try await parallelBalance(source: source)
             case .opencode:
                 return try await opencodeBalance(secret: secret)
+            case .deeprelay:
+                return try await deeprelayBalance(secret: secret)
             }
         } catch {
             return APIBalance(error: error.localizedDescription)
@@ -437,7 +443,93 @@ final class CPAQuotaClient: @unchecked Sendable {
             windows.append(CPAQuotaBucket(window: label, remainingFraction: remaining(usedPercent: percent), resetTime: reset))
             if string(window["status"]) == "rate-limited", let reset { cooldowns.append(CPACooldown(model: label, until: reset)) }
         }
-        return APIBalance(subscriptionWindows: windows, cooldowns: cooldowns)
+        return APIBalance(plan: "Go", subscriptionWindows: windows, cooldowns: cooldowns)
+    }
+
+    private func deeprelaySubscription(secret: String) async throws -> [String: Any] {
+        guard !secret.isEmpty else { throw QueryError.missingSecret }
+        do {
+            return try await get(URL(string: "https://api.deeprelay.ai/v1/billing/subscription")!, secret: secret)
+        } catch QueryError.http(401, false) {
+            throw QueryError.deeprelayInvalidKey
+        }
+    }
+
+    private func deeprelayBalance(secret: String) async throws -> APIBalance {
+        async let subscriptionResponse = deeprelaySubscription(secret: secret)
+        async let balanceResponse = get(URL(string: "https://api.deeprelay.ai/v1/billing/balance")!, secret: secret)
+        let subscription = try await subscriptionResponse
+        // Balance is supplementary: quota remains useful when this endpoint fails.
+        let balance = try? await balanceResponse
+        return try Self.parseDeepRelay(subscription: subscription, balance: balance)
+    }
+
+    /// Parses the two provider responses without transport, for unit tests and cached data.
+    static func parseDeepRelay(subscriptionData: Data, balanceData: Data? = nil) throws -> APIBalance {
+        guard let subscription = (try? JSONSerialization.jsonObject(with: subscriptionData)) as? [String: Any] else {
+            throw QueryError.invalidResponse
+        }
+        let balance: [String: Any]?
+        if let balanceData {
+            balance = (try? JSONSerialization.jsonObject(with: balanceData)) as? [String: Any]
+        } else {
+            balance = nil
+        }
+        return try parseDeepRelay(subscription: subscription, balance: balance)
+    }
+
+    private static func parseDeepRelay(subscription: [String: Any], balance: [String: Any]?) throws -> APIBalance {
+        func number(_ value: Any?) -> Double? {
+            let result: Double?
+            if let value = value as? NSNumber {
+                guard CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
+                result = value.doubleValue
+            } else if let value = value as? String {
+                result = Double(value)
+            } else {
+                result = nil
+            }
+            return result.flatMap { $0.isFinite ? $0 : nil }
+        }
+        func ratio(usage: [String: Any], quota: [String: Any], usedKey: String, limitKey: String) throws -> Double? {
+            guard let limit = number(quota[limitKey]) else { throw QueryError.invalidResponse }
+            guard limit > 0 else { return nil }
+            guard let used = number(usage[usedKey]) else { throw QueryError.invalidResponse }
+            return used / limit
+        }
+        func bucket(window: String, input: Double?, output: Double?, reset: Date?) -> CPAQuotaBucket? {
+            guard let used = [input, output].compactMap({ $0 }).max() else { return nil }
+            return CPAQuotaBucket(window: window, remainingFraction: min(1, max(0, 1 - used)), resetTime: reset)
+        }
+
+        guard subscription["subscribed"] as? Bool == true,
+              let quota = subscription["quota"] as? [String: Any],
+              let usage = subscription["usage"] as? [String: Any] else {
+            throw QueryError.deeprelayNoSubscription
+        }
+        let weekly = bucket(
+            window: "weekly",
+            input: try ratio(usage: usage, quota: quota,
+                             usedKey: "weekly_weighted_input_tokens", limitKey: "weekly_input_tokens"),
+            output: try ratio(usage: usage, quota: quota,
+                              usedKey: "weekly_weighted_output_tokens", limitKey: "weekly_output_tokens"),
+            reset: (usage["week_resets_at"] as? String).flatMap { isoDate($0) })
+        let monthlyReset = (usage["period_end"] as? String) ?? (subscription["current_period_end"] as? String)
+        let monthly = bucket(
+            window: "monthly",
+            input: try ratio(usage: usage, quota: quota,
+                             usedKey: "weighted_input_tokens", limitKey: "input_tokens_monthly"),
+            output: try ratio(usage: usage, quota: quota,
+                              usedKey: "weighted_output_tokens", limitKey: "output_tokens_monthly"),
+            reset: monthlyReset.flatMap { isoDate($0) })
+        let amount = balance.flatMap { json -> Double? in
+            if let dollars = number(json["balance_dollars"]) { return dollars }
+            return number(json["balance_cents"]).map { $0 / 100 }
+        }
+        let plan = ((subscription["plan"] as? [String: Any])?["name"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return APIBalance(balance: amount, plan: plan?.isEmpty == false ? plan : nil,
+                          subscriptionWindows: [weekly, monthly].compactMap { $0 })
     }
 
     /// Parallel: OAuth refresh, then the official service balance. The
@@ -543,6 +635,15 @@ final class CPAQuotaClient: @unchecked Sendable {
     func testAPIConnection(source: APISource, secret: String) async -> String? {
         let now = Date()
         let midnight = Self.utcCalendar.startOfDay(for: now)
+        if source.kind == .deeprelay {
+            do {
+                let subscription = try await deeprelaySubscription(secret: secret)
+                _ = try Self.parseDeepRelay(subscription: subscription, balance: nil)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
         if source.kind == .openAI || source.kind == .claudeGrant,
            (try? grantPeriod(source: source, now: now).start) == midnight {
             // The new period has no complete days yet. Test with yesterday's report.
@@ -781,7 +882,7 @@ final class CPAQuotaClient: @unchecked Sendable {
         }
         guard answered else { throw lastError }
         guard !groups.isEmpty else { throw QueryError.invalidResponse }
-        return CPAQuotaData(groups: groups)
+        return CPAQuotaData(plan: file.planType, groups: groups)
     }
 
     private func antigravityWindow(_ raw: String?) -> String {
@@ -1379,6 +1480,8 @@ final class CPAQuotaClient: @unchecked Sendable {
         case unsupportedKind
         case opencodeInvalidKey
         case opencodeNoEntitlement
+        case deeprelayInvalidKey
+        case deeprelayNoSubscription
         case parallelMissingAuth
         case parallelAuthExpired
         case parallelAccessDenied
@@ -1391,7 +1494,7 @@ final class CPAQuotaClient: @unchecked Sendable {
             case .invalidGrant: return "请填写每月发放日（1–28）和大于 0 的每期金额。"
             case .invalidBalance: return "请填写有效的美元余额。"
             case .missingCPA: return "没有可用的 CPA 管理密钥。"
-            case .missingCPABilling: return "请在 API 设置里选择 CPA 上游"
+            case .missingCPABilling: return "请在「设置 → API」里选择 CPA 上游"
             case .invalidResponse: return "服务返回的数据格式不正确。"
             case .connection(let timeout, _): return timeout ? "连不上（请求超时）" : "连不上"
             case .http(let status, let isCPA):
@@ -1408,8 +1511,10 @@ final class CPAQuotaClient: @unchecked Sendable {
             case .unsupportedKind: return "暂不支持查询这类账号的额度"
             case .opencodeInvalidKey: return "密钥无效"
             case .opencodeNoEntitlement: return "没有 Go 订阅，或密钥不在覆盖范围"
-            case .parallelMissingAuth: return "未授权，到 API 设置里授权"
-            case .parallelAuthExpired: return "授权失效，到 API 设置里重新授权"
+            case .deeprelayInvalidKey: return "密钥无效"
+            case .deeprelayNoSubscription: return "没有 deeprelay 订阅"
+            case .parallelMissingAuth: return "未授权，到「设置 → API」里授权"
+            case .parallelAuthExpired: return "授权失效，到「设置 → API」里重新授权"
             case .parallelAccessDenied: return "已拒绝授权"
             case .parallelAuthTimeout: return "授权超时，请重试"
             }

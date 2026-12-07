@@ -54,9 +54,8 @@ exactly as before.
 | `SwivelViewModel` | `ObservableObject` source of truth for the SwiftUI popover; rebuilds its published snapshot wherever the old menu was rebuilt |
 | `StatusItemController` | The translucent `NSPopover` (SwiftUI content), left/right-click routing, minimal right-click fallback `NSMenu` |
 | `PopoverRootView` / `AccountRowView` / `CPAPageView` / `APIPageView` | Four-page SwiftUI view layer, with Local and CPA sharing `CPAPageView` |
-| `SettingsWindow(section:)` | Independent CPA and API settings windows, sharing the existing forms and persistence |
-| `LocalSettingsWindow` | Lists detected local logins and handles opt-in |
-| `Gateway` / `GatewayRowView` / `GatewaySettingsWindow` / `GatewayUsage` | Third-party gateway configuration, `Claude-3p` config library writes, `/v1/models` connection test and local usage ledger attribution |
+| `SettingsWindowController` / `SettingsRootView` | One resizable Settings window with General, Claude, CLI, CPA and API pages, persistent page selection, page-visible reloads and shared native forms |
+| `Gateway` / `GatewayRowView` / `GatewaySettingsView` / `GatewayUsage` | Third-party gateway configuration, `Claude-3p` config library writes, `/v1/models` connection test and local usage ledger attribution |
 | `UsageFormatting` | Reset countdowns and quota colors shared by the popover rows |
 | `LiveUsageClient` | Decrypts an account's session cookie and fetches 5h/7d/Fable utilization from claude.ai when explicitly requested |
 | `Theme` | Color palette (`MenuStyle`), swatch rendering, status colors, hex↔Color bridges |
@@ -334,7 +333,7 @@ change therefore cannot overwrite each other's unrelated keys. This lock
 protects the state file within the running manager; it is separate from
 the gate protecting longer profile mutations.
 
-## Keychain handling
+## Secret files and Keychain handling
 
 The Electron `safeStorage` API encrypts cookies with a device-local key
 stored as the `Claude Safe Storage` / `Claude Key` keychain item.
@@ -359,6 +358,20 @@ undecryptable cookies. When `safe_storage.key` is missing, unreadable, or
 empty, or when reading `Claude Safe Storage` from the keychain throws an
 error, this check is skipped and the switch continues.
 
+CPA management keys, Quick keys, API/admin keys and Gateway keys are stored
+as an ID-to-secret JSON dictionary in `~/.swivel/secrets.json`. The directory
+is mode `0700` and the file is mode `0600`. Writes hold `secrets.lock`, write
+an owner-only temporary file in the same directory and atomically rename it.
+
+The first secret read migrates the Keychain item only when the file does not
+exist. It reads `com.uhovohu.swivel-sync.secrets` / `secrets`, falling back to
+`secrets.rebuild`; if neither exists, it writes an empty dictionary. After
+writing, it reads the file back and compares the dictionary before deleting
+both Keychain entries. Write or verification failures retain the Keychain
+entries for another attempt. Deletion failures are logged and do not prevent
+use of the verified file. An existing file is always the only source, and
+ordinary app startup does not trigger this read or migration.
+
 ## Packaging and releases
 
 The app has no automatic updates. New versions are installed from the
@@ -371,6 +384,8 @@ therefore signs the app directly, without `--deep`:
 - **Developer ID** is selected through `SIGN_IDENTITY` or keychain
   auto-detection, with hardened runtime and a secure timestamp.
 - **Ad-hoc** is the fallback when no certificate is available.
+
+Keychain is used only to read Claude and agy logins via `/usr/bin/security`.
 
 Notarization still uses `NOTARY_PROFILE` (and optionally
 `NOTARY_KEYCHAIN`). The order remains build → app signing → notarize →
@@ -445,18 +460,35 @@ of quota queries.
 
 ### Local logins
 
-`LocalLogin.registry` describes how to discover a login, read its credentials,
-refresh its access token and prepare the provider query. Its first entry
-detects agy's `gemini` / `antigravity` Keychain item by attributes. Checking
-the login in Local settings reads the item and saves the selection in
+`LocalLogin.registry` contains one entry for each account home under
+`~/.swivel/agy-homes`. It describes how to discover the subaccount, read its
+credentials, refresh its access token and prepare the provider query. For every
+login, Swivel reads newer agy's file `<home>/.gemini/antigravity-cli/antigravity-oauth-token`
+first and falls back to older agy's `gemini` / `antigravity` item in that home's
+own Keychain only when the file is absent; a file that fails to parse is
+reported as an error, with no Keychain fallback. A folder counts as an account
+home when it holds either its own login keychain or that file.
+Checking the login in Settings → CLI reads it and saves the selection in
 `state.json` under `localLogins`. The first eligible refresh after relaunch
-reads the credential with normal Keychain authorization. An explicit refresh checks
-that the item still exists before using the in-memory credential. After
+reads the credential again (with normal Keychain authorization when it comes
+from the Keychain). An explicit refresh checks that the login still exists
+before using the in-memory credential. After
 switching agy accounts, re-enable the login to load the new credential.
+Loading `LocalQuotaStore` drops a saved `agy` selection, persists the remaining
+subaccount selections and removes the `local/agy` quota record.
 
 Adding an account uses the `agy-account` script, which invokes Antigravity CLI
 at `~/.local/bin/agy`. An installation elsewhere requires a symbolic link at
-that path. Each isolated login uses `~/.agy-homes/<name>` as its home directory.
+that path. Each isolated login uses `~/.swivel/agy-homes/<name>` as its home directory.
+
+At launch, `SwivelDirMigration` runs once in the background. It moves
+`~/Claude/claude-list-sync-bak` wholesale to `~/.swivel/list-sync-backups` when
+the destination does not exist, then invokes the bundled `agy-account migrate`
+to rename `~/.agy-homes` to `~/.swivel/agy-homes`. Existing destinations are
+never merged or overwritten. The agy move is deferred while an agy process is
+running and retried at a later launch; until the new root exists, both the
+script and local-login discovery continue to use the old root. Account
+keychains are re-registered at their new absolute paths after the rename.
 
 On refresh, Swivel renews an access token with 60 seconds or less remaining
 and resolves Antigravity's project with `loadCodeAssist`. During preparation it
@@ -515,13 +547,13 @@ come from a pipe, never an argument, so it is not shown or kept in shell
 history. CPA and Quick entries are matched by name and API entries by kind and name.
 Empty standard input (for example, `< /dev/null`) updates the settings and
 keeps the existing key. New entries require a key. The CLI writes supplied
-keys to Swivel's own Keychain item and queues a non-secret configuration
+keys to `~/.swivel/secrets.json` and queues a non-secret configuration
 request in `key-import-requests.json`, using `flock`
 to serialize imports. It does not initialize `ProfileManager` or `CPAStore`
 and does not write `state.json` or `quota-records.json`.
 
 `Swivel --set-key api gemini <name> [--balance X] [--expires YYYY-MM-DD] [--cpa-upstream <name>]`
-queues only the supplied settings and skips standard input and Keychain access.
+queues only the supplied settings and skips standard input and secret-file access.
 A new entry requires `--balance`. Providing it records the submission time as
 `balanceSetAt`, including when the amount matches the existing balance.
 For OpenAI grants, Claude grants, and Gemini, `--cpa-upstream <name>`
@@ -533,8 +565,8 @@ or startup, the main app consumes pending requests, saves configuration and
 reloads source settings and keys. Settings-only requests save configuration
 without reading or writing the key. If the app is closed, requests
 wait for its next launch. A processed queue is saved empty rather than deleted.
-Visible CPA/API settings windows reload imported changes with one read of the
-shared Keychain item; closed windows read nothing until shown again. Open editor
+An open Settings window reloads imported CPA/API changes with one read of the
+shared secrets file; a closed window reads nothing until shown again. Open editor
 forms stay open with their typed values; saving writes the form's key under
 the import file lock. Importing a key does not query quotas.
 
@@ -608,8 +640,8 @@ A missing plugin or a 404 from these plugin endpoints is an error for that
 account type, not a failure of the whole CPA server. Management authentication
 errors (401/403) and connection failures still stop that server's other work.
 
-CPA source URLs must use HTTPS. Management keys and API keys live in the
-Mac keychain; `state.json` contains source settings but no keys. CPA
+CPA source URLs must use HTTPS. Management keys and API keys live in
+`~/.swivel/secrets.json` (mode `0600`); `state.json` contains source settings but no keys. CPA
 account IDs needed for forwarding are kept in memory and re-read after
 restart. Changing a CPA's address or deleting it clears its records;
 renaming it or changing only the key retains them.
@@ -628,6 +660,17 @@ both preferences. Account collapse keys also use the stable source ID and accoun
 Stable source IDs keep preferences attached through
 renames; deleting a CPA or changing its address clears them along with its
 records. Move actions at the first/last row do nothing.
+
+OpenCode Go and DeepRelay are API subscriptions, excluded from the API balance
+groups and rendered through the same `CPAAccountView` as CPA quota accounts.
+OpenCode keeps its rolling, weekly and monthly windows and the fixed `Go` plan
+label. DeepRelay concurrently queries `/v1/billing/subscription` and
+`/v1/billing/balance`; only the former is required. Its stored `weekly` and
+`monthly` buckets use the larger used fraction of input versus output tokens,
+and the view labels them `7d` and `M`. The API-provided plan name and remaining
+fractions are saved in the API record. While the pointer is on the DeepRelay
+account, its balance appears as the row's hover note, left of the query time,
+rather than as another quota or balance row.
 
 Ollama, DeepSeek, OpenAI and Claude query the providers directly. OpenAI and Claude grant balances
 subtract official spend from the configured monthly grant. The read-only admin
@@ -707,16 +750,18 @@ account-style collapse button followed by a “…” menu with only “上移�
 AppStorage collapse key, `collapsedAPIService.<kind.rawValue>`; collapsing
 leaves only the title. The old OpenAI-only
 key needs no migration. Rows have no individual time or buttons. An empty API page offers
-“打开 API 设置…”, and an empty CPA page offers “打开 CPA 设置…”.
+“打开设置…”, and an empty CPA or CLI page offers the same action.
 
 The footer keeps Claude status on Claude, shows “N Local” on Local, “N CPA” on CPA, and
 “N API” on API (each configured account counts separately), using
-the existing `footerFont` for counts. The gear menu has separate “Local 设置…”,
-“CPA 设置…” and “API 设置…” actions. Two `SettingsWindow(section:)` instances own
-independent windows/models, titled “CPA 设置” and “API 设置”, and reuse the
-existing sections, validation, connection tests and save logic. Each window
-is sized for its own list, scrolling for longer lists. Existing `state.json`
-`cpaSources` / `apiSources`, source IDs, keychain entries and `api/<source ID>`
+the existing `footerFont` for counts. The gear menu has one “设置…” action.
+`SettingsWindowController` owns one window and separate CPA/API models. Its fixed
+170-point text sidebar selects General, Claude, CLI, CPA or API; the selected
+page is stored in `settingsSelectedPage`, and the right side scrolls. Claude
+combines sidebar sync and Gateway, while CPA combines CPA and AWS Quick sources.
+The existing forms, validation, connection tests and save logic are reused, and
+forms remain sheets attached to their pages. Existing `state.json`
+`cpaSources` / `apiSources`, source IDs, secrets-file entries and `api/<source ID>`
 quota records are unchanged; no migration is needed. Saving settings still
 performs no quota query. The API settings' connection test explicitly queries
 the provider for sources with their own key. If a grant period started at the
@@ -725,7 +770,7 @@ Gemini uses the API page refresh to check CPA Key Billing.
 
 ## Third-party gateways
 
-`Gateway` entries live under `gateways` in `state.json`, while each gateway's API key is stored under its ID in Swivel's Keychain item (`SecretStore`). In `GatewaySettingsWindow`, `GatewayClient.test` validates a gateway with `GET <base>/v1/models` (`anthropic-version: 2023-06-01`), trying `x-api-key` first and falling back to `Authorization: Bearer` on 401/403, and saves whichever scheme succeeded.
+`Gateway` entries live under `gateways` in `state.json`, while each gateway's API key is stored under its ID in `~/.swivel/secrets.json` (`SecretStore`). In `GatewaySettingsView`, `GatewayClient.test` validates a gateway with `GET <base>/v1/models` (`anthropic-version: 2023-06-01`), trying `x-api-key` first and falling back to `Authorization: Bearer` on 401/403, and saves whichever scheme succeeded.
 
 Switching to `.gateway(gateway, apiKey:)` runs under the same `SwitchCoordinator` / `ProfileManager` lock and sync flow as an account switch. When leaving an official account, Swivel verifies account identity and saves back the outgoing snapshot while leaving `~/Library/Application Support/Claude/` intact so switching back to that same account does not need to restore the folder. `DesktopGatewayConfig.apply` writes Swivel's fixed config file `~/Library/Application Support/Claude-3p/configLibrary/5a1c3e2b-7f4d-4c8e-9b61-2d0f8a7e5c13.json` (mode `0600`, holding the gateway URL, auth scheme and plaintext API key), registers/applies the `"Swivel"` entry in `_meta.json` without touching other library entries, and sets `deploymentMode` to `"3p"` in both `Claude/claude_desktop_config.json` and `Claude-3p/claude_desktop_config.json`. Switching back to an official account calls `DesktopGatewayConfig.restoreOfficial`, which resets `deploymentMode` to `"1p"` in both configs, removes Swivel's entry from `_meta.json`, and deletes Swivel's config file so the key does not stay on disk. Editing the currently active gateway's address, auth scheme or key rewrites Swivel's config file immediately.
 
@@ -749,7 +794,7 @@ with its official provider. These queries run only at the triggers documented ab
 Local uses Google's OAuth and Antigravity endpoints over HTTPS. The refresh
 token stays in agy's Keychain item and Swivel's memory while the login is enabled.
 
-Third-party gateway keys stay in Swivel's Keychain item while unused, are written
+Third-party gateway keys stay in `~/.swivel/secrets.json` while unused, are written
 in plaintext to Swivel's `0600` file under `Claude-3p/configLibrary/` while a
 gateway is active, and are deleted when switching back to an official account.
 Gateway connection tests transmit the configured key over HTTPS to that gateway's

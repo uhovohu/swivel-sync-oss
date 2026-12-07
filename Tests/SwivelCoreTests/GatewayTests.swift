@@ -88,6 +88,21 @@ struct GatewayTests {
         #expect(!DesktopGatewayConfig.isLive(baseURL: gateway.baseURL, support: support))
     }
 
+    @Test @MainActor func settingsGatewayDropOrderIsPersisted() throws {
+        defer { cleanup() }
+        let manager = ProfileManager(home: home)
+        let other = Gateway(id: "g2", name: "Other", baseURL: "https://other.example.com", authScheme: "x-api-key")
+        try manager.saveGateways([gateway, other])
+        let secrets = SecretStore(
+            secretsURL: home.appendingPathComponent("secrets.json"),
+            lockURL: home.appendingPathComponent("secrets.lock")
+        )
+        let model = GatewaySettingsModel(manager: manager, secretStore: secrets, onChange: {})
+        try model.reorder([other.id, gateway.id])
+        #expect(model.gateways.map(\.id) == [other.id, gateway.id])
+        #expect(manager.gateways().map(\.id) == [other.id, gateway.id])
+    }
+
     // MARK: - Switching
 
     private func makeManager(launches: LaunchCounter) -> ProfileManager {

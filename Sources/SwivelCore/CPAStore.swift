@@ -123,6 +123,7 @@ final class CPAStore: ObservableObject {
                   record.fetchedAt != nil || record.error != nil else { continue }
             results[source.id] = APIBalance(balance: record.balance, allowance: record.allowance,
                                             expiresAt: record.expiresAt, permanentBalance: record.permanentBalance,
+                                            plan: record.plan,
                                             error: record.error,
                                             cpaCost: record.cpaCost ?? record.cpaTodayCost,
                                             subscriptionWindows: record.subscriptionWindows ?? [],
@@ -158,7 +159,7 @@ final class CPAStore: ObservableObject {
     }
 
     var oldestAPIQueryTime: Date? {
-        apiSources.filter { $0.kind != .opencode }
+        apiSources.filter { !$0.kind.isSubscription }
             .compactMap { apiQueryTime(id: $0.id) }.min()
     }
 
@@ -546,7 +547,8 @@ final class CPAStore: ObservableObject {
                 record.permanentBalance = result.permanentBalance
                 if source.kind.usesEnteredBalance { record.cpaCost = result.cpaCost }
                 else { record.cpaTodayCost = result.cpaCost }
-                if source.kind == .opencode {
+                if source.kind.isSubscription {
+                    record.plan = result.plan
                     record.subscriptionWindows = result.subscriptionWindows
                     record.cooldowns = result.cooldowns
                 }
@@ -650,7 +652,7 @@ final class CPAStore: ObservableObject {
                               requiresSecret: api.kind.requiresSecret, hadSecret: previous?.kind.requiresSecret == true)
     }
 
-    /// An omitted secret leaves the existing Keychain entry untouched when the source needs it.
+    /// An omitted secret leaves the existing secrets-file entry untouched when the source needs it.
     private func saveConfiguration<T: Identifiable & Encodable>(_ value: T, in sources: [T], key: String,
                                                                 secret: String?, requiresSecret: Bool = true,
                                                                 hadSecret: Bool = true) throws where T.ID == String {
@@ -694,20 +696,46 @@ final class CPAStore: ObservableObject {
         reloadConfiguration()
     }
 
+    func removeQuick(id: String) throws {
+        let updated = quickSources.filter { $0.id != id }
+        try persist(updated, key: "quickSources", id: id, secret: nil)
+        reloadConfiguration()
+    }
+
+    func reorderCPA(_ ids: [String]) throws {
+        try reorder(sources, ids: ids, key: "cpaSources")
+    }
+
+    func reorderAPI(_ ids: [String]) throws {
+        try reorder(apiSources, ids: ids, key: "apiSources")
+    }
+
+    func reorderQuick(_ ids: [String]) throws {
+        try reorder(quickSources, ids: ids, key: "quickSources")
+    }
+
+    /// Keep the existing single-item move API for the main popover and other callers.
     func moveCPA(id: String, offset: Int) throws {
-        try move(id: id, offset: offset, in: sources, key: "cpaSources")
+        try reorderCPA(movedIDs(sources, id: id, offset: offset))
     }
 
     func moveAPI(id: String, offset: Int) throws {
-        try move(id: id, offset: offset, in: apiSources, key: "apiSources")
+        try reorderAPI(movedIDs(apiSources, id: id, offset: offset))
     }
 
-    private func move<T: Identifiable & Encodable>(id: String, offset: Int, in sources: [T], key: String) throws where T.ID == String {
-        guard let from = sources.firstIndex(where: { $0.id == id }),
-              sources.indices.contains(from + offset), offset != 0 else { return }
-        var values = sources
-        let value = values.remove(at: from)
-        values.insert(value, at: from + offset)
+    func moveQuick(id: String, offset: Int) throws {
+        try reorderQuick(movedIDs(quickSources, id: id, offset: offset))
+    }
+
+    private func movedIDs<T: Identifiable>(_ values: [T], id: String, offset: Int) -> [String] where T.ID == String {
+        var ids = values.map(\.id)
+        guard let from = ids.firstIndex(of: id), ids.indices.contains(from + offset), offset != 0 else { return ids }
+        ids.swapAt(from, from + offset)
+        return ids
+    }
+
+    private func reorder<T: Identifiable & Encodable>(_ sources: [T], ids: [String], key: String) throws where T.ID == String {
+        guard let values = SettingsOrdering.reorder(sources, ids: ids), values.map(\.id) != sources.map(\.id) else { return }
         try persistConfiguration(values, key: key)
         reloadConfiguration()
     }

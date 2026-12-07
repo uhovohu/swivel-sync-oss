@@ -15,7 +15,7 @@ enum SyncEngine {
 
     static let thirdPartyName = "Claude-3p"
     static func backupRoot(for manager: ProfileManager) -> URL {
-        manager.home.appendingPathComponent("Claude/claude-list-sync-bak")
+        manager.home.appendingPathComponent(".swivel/list-sync-backups")
     }
 
     struct Result: Sendable {
@@ -179,7 +179,7 @@ enum SyncEngine {
 
         if !missing.isEmpty {
             let lines = missing.map { "\($0.name)：\($0.note)" }.joined(separator: "\n")
-            return Result(ok: false, changed: 0, output: "有账号找不到侧边栏文件夹：\n\(lines)\n\n可以在同步设置里取消勾选它。")
+            return Result(ok: false, changed: 0, output: "有账号找不到侧边栏文件夹：\n\(lines)\n\n可以在「设置 → Claude」里取消勾选它。")
         }
         if sides.count < 2 {
             return Result(ok: true, changed: 0, output: "参与同步的不到两边，不用同步")

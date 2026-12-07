@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Swivel Sync: the "同步设置" window — which accounts take part in the
-/// sidebar list sync, and how the sync behaves.
+/// Which accounts take part in sidebar list sync, and how sync behaves.
 final class SyncSettingsModel: ObservableObject {
     struct Row: Identifiable {
         let name: String
@@ -108,63 +107,148 @@ final class SyncSettingsModel: ObservableObject {
 
 struct SyncSettingsView: View {
     @ObservedObject var model: SyncSettingsModel
+    @State private var showAccounts = false
     @State private var showThirdPartyInfo = false
+    @State private var showDeleteInfo = false
+    @State private var showFailureInfo = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("参与同步的账号")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsSectionTitle("侧边栏同步")
+                .padding(.bottom, 6)
+            SettingsGroup {
+                HStack {
+                    Text("切换账号时自动同步")
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { model.onSwitch },
+                        set: { model.set(\.onSwitch, "syncOnSwitch", $0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                }
+                .settingsRow()
+                Divider()
+                HStack {
+                    Text("同步账号")
+                    Spacer()
+                    Button { showAccounts.toggle() } label: {
+                        HStack(spacing: 4) {
+                            Text("已选 \(model.rows.filter(\.enabled).count) 个")
+                            Image(systemName: "chevron.down").font(.system(size: 10))
+                        }
+                    }
+                    .controlSize(.small)
+                    .popover(isPresented: $showAccounts, arrowEdge: .bottom) {
+                        accountPicker
+                    }
+                }
+                .settingsRow()
+                Divider()
+                HStack(spacing: 6) {
+                    Text("同步删除")
+                    SettingsIconButton("info.circle", help: "说明") { showDeleteInfo.toggle() }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { model.deletes },
+                        set: { model.set(\.deletes, "syncDeletes", $0) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .labelsHidden()
+                }
+                .settingsRow()
+                if showDeleteInfo {
+                    inlineNote("一个账号的侧边栏里删掉的对话，同步时其他账号里也一起删掉。")
+                }
+                Divider()
+                HStack(spacing: 6) {
+                    Text("同步失败时")
+                    SettingsIconButton("info.circle", help: "说明") { showFailureInfo.toggle() }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { model.failAbort },
+                        set: { model.set(\.failAbort, "syncFailAbort", $0) }
+                    )) {
+                        Text("继续切换").tag(false)
+                        Text("留在原账号").tag(true)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                .settingsRow()
+                if showFailureInfo {
+                    inlineNote("继续切换：照样切到新账号，只弹一条提示。\n留在原账号：取消这次切换。")
+                }
+                Divider()
+                HStack {
+                    Text("备份保留")
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { model.keep },
+                        set: { model.set(\.keep, "backupKeep", $0) }
+                    )) {
+                        ForEach(SyncSettingsModel.keepChoices, id: \.self) {
+                            Text("\($0) 份").tag($0)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                .settingsRow()
+                Divider()
+                HStack {
+                    Text("完成后显示通知")
+                    Spacer()
+                    Toggle("", isOn: Binding(get: { model.notify }, set: { model.set(\.notify, "syncNotify", $0) }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                }
+                .settingsRow()
+                Divider()
+                HStack(spacing: 8) {
+                    Button("立即同步") { model.onSyncNow() }
+                    Button("恢复备份…") { model.onRestore() }
+                    Button("打开备份文件夹") {
+                        try? FileManager.default.createDirectory(at: model.backupRoot, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(model.backupRoot)
+                    }
+                }
+                .controlSize(.small)
+                .settingsRow()
+            }
+        }
+        .font(.system(size: 13))
+        .settingsPageContent(bottom: 0)
+    }
 
-            VStack(spacing: 0) {
+    private var accountPicker: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(model.rows) { row in
                     if row.id != model.rows.first?.id { Divider() }
                     accountRow(row)
-                }
-            }
-            .background(RoundedRectangle(cornerRadius: 8).stroke(Color(.separatorColor)))
-
-            Text("选项")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("切换账号时自动同步", isOn: Binding(get: { model.onSwitch }, set: { model.set(\.onSwitch, "syncOnSwitch", $0) }))
-                HStack {
-                    Text("同步失败时")
-                    Picker("", selection: Binding(get: { model.failAbort }, set: { model.set(\.failAbort, "syncFailAbort", $0) })) {
-                        Text("取消切换，回到原账号").tag(true)
-                        Text("照常切换，只提示").tag(false)
+                    if row.isThirdParty && showThirdPartyInfo {
+                        inlineNote("Claude-3p 是第三方模式，它的侧边栏存在另一个数据目录里。\n需要打开并使用过 3p 模式，才能勾选同步。")
                     }
-                    .labelsHidden()
-                    .fixedSize()
                 }
-                Toggle("同步删除（一边删了，其他边也删）", isOn: Binding(get: { model.deletes }, set: { model.set(\.deletes, "syncDeletes", $0) }))
-                Toggle("完成后显示通知", isOn: Binding(get: { model.notify }, set: { model.set(\.notify, "syncNotify", $0) }))
-                HStack {
-                    Text("备份保留最近")
-                    Picker("", selection: Binding(get: { model.keep }, set: { model.set(\.keep, "backupKeep", $0) })) {
-                        ForEach(SyncSettingsModel.keepChoices, id: \.self) { Text("\($0)").tag($0) }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                    Text("次")
-                }
-            }
-            .font(.system(size: 13))
-
-            HStack {
-                Spacer()
-                Button("恢复备份…") { model.onRestore() }
-                Button("打开备份文件夹") {
-                    try? FileManager.default.createDirectory(at: model.backupRoot, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(model.backupRoot)
-                }
-                Button("立即同步") { model.onSyncNow() }
             }
         }
-        .padding(18)
-        .frame(width: 440)
+        .frame(width: 430)
+        .frame(maxHeight: 380)
+    }
+
+    private func inlineNote(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 36)
+            .padding(.trailing, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.035))
     }
 
     private func accountRow(_ row: SyncSettingsModel.Row) -> some View {
@@ -178,50 +262,23 @@ struct SyncSettingsView: View {
                 Text("当前").font(.system(size: 11)).foregroundStyle(.secondary)
             }
             if row.isThirdParty {
-                Button { showThirdPartyInfo.toggle() } label: {
-                    Image(systemName: "info.circle").foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $showThirdPartyInfo, arrowEdge: .bottom) {
-                    Text("Claude-3p 是第三方模式，它的侧边栏存在另一个数据目录里。\n需要打开并使用过 3p 模式，才能勾选同步。")
-                        .font(.system(size: 12))
-                        .padding(12)
-                        .frame(width: 260)
-                }
+                SettingsIconButton("info.circle", help: "说明") { showThirdPartyInfo.toggle() }
             }
             Spacer()
             if let dir = row.dir {
                 Text("已找到")
                     .font(.system(size: 11))
-                    .foregroundStyle(Color(.systemGreen))
+                    .foregroundStyle(.secondary)
                     .help(dir.path)
             } else {
                 Text(row.userDisabled ? "未找到，已取消勾选" : "未找到")
                     .font(.system(size: 11))
-                    .foregroundStyle(row.userDisabled ? Color.secondary : Color(.systemOrange))
+                    .foregroundStyle(.secondary)
                     .help(row.note)
                 Button("选择…") { model.chooseFolder(for: row.name) }
                     .controlSize(.small)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .settingsRow()
     }
-}
-
-/// Owns the single settings window; re-showing it reloads the account list.
-final class SyncSettingsWindow {
-    private let managed = ManagedWindow()
-    private var model: SyncSettingsModel?
-
-    func show(manager: ProfileManager, onSyncNow: @escaping () -> Void, onRestore: @escaping () -> Void) {
-        model?.reload()
-        managed.show(title: "同步设置") {
-            let model = SyncSettingsModel(manager: manager, onSyncNow: onSyncNow, onRestore: onRestore)
-            self.model = model
-            return SyncSettingsView(model: model)
-        }
-    }
-
-    func close() { managed.close() }
 }

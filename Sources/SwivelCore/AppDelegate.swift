@@ -10,16 +10,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private lazy var viewModel = SwivelViewModel(manager: manager, statusChecker: statusChecker)
     private var statusItemController: StatusItemController?
-    private let syncSettingsWindow = SyncSettingsWindow()
     @MainActor private lazy var localStore = LocalQuotaStore(manager: manager)
-    @MainActor private lazy var localSettingsWindow = LocalSettingsWindow()
     @MainActor private lazy var cpaStore = CPAStore(manager: manager)
-    @MainActor private lazy var cpaSettingsWindow = SettingsWindow(section: .cpa)
-    @MainActor private lazy var apiSettingsWindow = SettingsWindow(section: .api)
     @MainActor private lazy var gatewayModel = GatewaySettingsModel(
         manager: manager, secretStore: SecretStore(), onChange: { [weak self] in self?.refreshUI() })
-    @MainActor private lazy var gatewaySettingsWindow = GatewaySettingsWindow()
-    @MainActor private lazy var generalSettingsWindow = GeneralSettingsWindow()
+    @MainActor private lazy var settingsWindow = SettingsWindowController(
+        manager: manager, localStore: localStore, cpaStore: cpaStore, gatewayModel: gatewayModel,
+        onSyncNow: { [weak self] in self?.handleSyncNow() },
+        onRestore: { [weak self] in self?.handleRestoreBackup() },
+        onIconChange: { [weak self] in self?.refreshUI() })
 
     // Tracks whether the user is mid-conversation in Claude, so a switch
     // can warn before discarding a draft.
@@ -45,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        SwivelDirMigration.start()
         CommandLinks.install()
         installEditMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -101,8 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyPendingKeyImports() {
         do { try KeyImport.applyPending(to: cpaStore) }
         catch { NSLog("Swivel key import: %@", error.localizedDescription) }
-        cpaSettingsWindow.reloadIfOpen()
-        apiSettingsWindow.reloadIfOpen()
+        settingsWindow.reloadIfOpen()
     }
 
     /// Run preflight confirmations on the main thread. SwitchCoordinator
@@ -296,24 +295,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 guard let self else { return }
                 self.statusItemController?.closePopover()
-                self.localSettingsWindow.show(store: self.localStore)
+                self.settingsWindow.show(page: .cli)
             }
         }
         actions.cpaSettings = { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 self.statusItemController?.closePopover()
-                self.cpaSettingsWindow.show(store: self.cpaStore)
+                self.settingsWindow.show(page: .cpa)
             }
         }
         actions.apiSettings = { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 self.statusItemController?.closePopover()
-                self.apiSettingsWindow.show(store: self.cpaStore) { [weak self] in
-                    guard let self else { return }
-                    self.cpaSettingsWindow.show(store: self.cpaStore)
-                }
+                self.settingsWindow.show(page: .api)
             }
         }
         actions.switchToGateway = { [weak self] id in
@@ -326,14 +322,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 guard let self else { return }
                 self.statusItemController?.closePopover()
-                self.gatewaySettingsWindow.show(model: self.gatewayModel, addNew: true)
-            }
-        }
-        actions.gatewaySettings = { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.statusItemController?.closePopover()
-                self.gatewaySettingsWindow.show(model: self.gatewayModel)
+                self.settingsWindow.show(page: .claude, addGateway: true)
             }
         }
         actions.renameGateway = { [weak self] id in
@@ -385,11 +374,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // sees the swatch change in place.
             self?.setProfileColor(profile: profile, hex: hex)
         }
-        actions.generalSettings = { [weak self] in
+        actions.settings = { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 self.statusItemController?.closePopover()
-                self.generalSettingsWindow.show { [weak self] in self?.refreshUI() }
+                self.settingsWindow.show()
             }
         }
         actions.openStatusPage = { [weak self] in self?.handleOpenStatusPage() }
@@ -421,7 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         guard !key.isEmpty else {
-            Dialogs.alert("\(gateway.name) 没有密钥", style: .warning, detail: "先在「Gateway 设置…」里填写密钥。")
+            Dialogs.alert("\(gateway.name) 没有密钥", style: .warning, detail: "先在「设置 → Claude」里填写 Gateway 的密钥。")
             return
         }
         performSwitch(to: .gateway(gateway, apiKey: key))
@@ -555,7 +544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         数据与隐私
           快照与记录均保存在本机，不收集遥测数据。用量查询仅在
-          手动刷新或命令触发时联网。密钥保存在钥匙串中；使用
+          手动刷新或命令触发时联网。密钥保存在 ~/.swivel/secrets.json；使用
           Gateway 期间，其密钥另写入 Claude 的配置文件，切回官方
           账号时删除。
 
@@ -590,11 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Swivel Sync: sync actions
 
     func openSyncSettings() {
-        syncSettingsWindow.show(
-            manager: manager,
-            onSyncNow: { [weak self] in self?.handleSyncNow() },
-            onRestore: { [weak self] in self?.handleRestoreBackup() }
-        )
+        Task { @MainActor in settingsWindow.show(page: .claude) }
     }
 
     func handleSyncNow() {
@@ -611,7 +596,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onStart: { [weak self] in
                 self?.statusItemController?.closePopover()
-                self?.syncSettingsWindow.close()
+                Task { @MainActor in self?.settingsWindow.close() }
                 self?.setSwitchingUI(target: "同步")
             },
             onProgress: updateProgress,
@@ -672,7 +657,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        syncSettingsWindow.close()
+        Task { @MainActor in settingsWindow.close() }
 
         let backup = backups[popup.indexOfSelectedItem]
         switcher.performRestore(

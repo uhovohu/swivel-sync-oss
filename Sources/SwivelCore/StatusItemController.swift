@@ -33,9 +33,10 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         self.fallbackMenu = fallbackMenu
         super.init()
 
-        // animates=false: with .preferredContentSize sizing, the resize
-        // that follows a row-count change would otherwise animate from
-        // the stale size and flash a visible empty band.
+        // Opening and closing use the system animation. Once shown, turn
+        // animation off: with .preferredContentSize sizing, a resize after
+        // a row-count change would otherwise animate from the stale size
+        // and flash a visible empty band. Closing paths turn it back on.
         popover.behavior = .transient
         popover.animates = false
         let hosting = NSHostingController(rootView: rootView)
@@ -53,6 +54,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     func closePopover() {
+        popover.animates = true
         popover.performClose(nil)
     }
 
@@ -65,6 +67,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
             closePopover()
         } else {
             onWillShow?()
+            popover.animates = true
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
             // Key status lets the popover receive hover + menu clicks
             // immediately, without an extra activating click.
@@ -87,7 +90,21 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         installGlassBackground()
     }
 
+    func popoverDidShow(_ notification: Notification) {
+        popover.animates = false
+    }
+
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        popover.animates = true
+        return true
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        popover.animates = true
+    }
+
     func popoverDidClose(_ notification: Notification) {
+        popover.animates = false
         // Single teardown point — covers click-outside, performClose
         // from UIActions, the toggle path, and escape.
         if let monitor = clickOutsideMonitor {

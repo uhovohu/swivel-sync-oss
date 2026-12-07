@@ -74,7 +74,7 @@ struct APIGrantPeriodTests {
         var source = APISource(id: "gemini", kind: .gemini, name: "Gemini",
                                balance: 73.84, balanceSetAt: start, expiresAt: expiry)
         let unconfigured = try await balance(source, hosts: ["gemini"])
-        #expect(unconfigured.error == "请在 API 设置里选择 CPA 上游")
+        #expect(unconfigured.error == "请在「设置 → API」里选择 CPA 上游")
 
         source.cpaBilling = CPABillingRef.upstream("gemini-paid", on: ["offline", "gemini", "gemini-zero"])
         let result = try await balance(source, hosts: ["offline", "gemini"])

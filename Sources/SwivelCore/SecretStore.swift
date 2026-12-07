@@ -1,18 +1,82 @@
 import Foundation
 import Security
+import Darwin
 
-/// CPA and API credentials share one item, separate from Claude's Safe Storage.
-/// Reading is lazy so opening the ordinary Claude page never touches Keychain.
+protocol SecretKeychain {
+    func copy(service: String, account: String) -> (status: OSStatus, data: Data?)
+    func delete(service: String, account: String) -> OSStatus
+}
+
+struct SystemSecretKeychain: SecretKeychain {
+    private func query(service: String, account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+    }
+
+    func copy(service: String, account: String) -> (status: OSStatus, data: Data?) {
+        var request = query(service: service, account: account)
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        return (status, result as? Data)
+    }
+
+    func delete(service: String, account: String) -> OSStatus {
+        SecItemDelete(query(service: service, account: account) as CFDictionary)
+    }
+}
+
+enum SecretFileWriter {
+    static func write(_ data: Data, to url: URL) throws {
+        let fileManager = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+
+        let temporaryURL = directory.appendingPathComponent(".secrets.json.\(UUID().uuidString).tmp")
+        guard fileManager.createFile(atPath: temporaryURL.path, contents: data,
+                                     attributes: [.posixPermissions: 0o600]) else {
+            throw POSIXError(.EIO)
+        }
+        defer { try? fileManager.removeItem(at: temporaryURL) }
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporaryURL.path)
+        guard rename(temporaryURL.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+}
+
+/// CPA, Quick, API and Gateway credentials share one owner-only JSON file.
+/// Migration from Keychain is lazy: ordinary app startup does not read secrets.
 final class SecretStore {
+    private static let service = "com.uhovohu.swivel-sync.secrets"
+    private static let account = "secrets"
+    private static let rebuildAccount = "secrets.rebuild"
+
     private var cachedSecrets: [String: String]?
-    private let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "com.uhovohu.swivel-sync.secrets",
-        kSecAttrAccount as String: "secrets"
-    ]
+    private let keychain: any SecretKeychain
+    private let secretsURL: URL
+    private let lockURL: URL
+    private let writeSecrets: (Data, URL) throws -> Void
+
+    init(keychain: any SecretKeychain = SystemSecretKeychain(),
+         secretsURL: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".swivel/secrets.json"),
+         lockURL: URL = ConfigurationFileLock.root.appendingPathComponent("secrets.lock"),
+         writeSecrets: @escaping (Data, URL) throws -> Void = SecretFileWriter.write) {
+        self.keychain = keychain
+        self.secretsURL = secretsURL
+        self.lockURL = lockURL
+        self.writeSecrets = writeSecrets
+    }
 
     /// Forget what was read: another process (`Swivel --set-key`) may have
-    /// changed the item.
+    /// changed the file.
     func invalidate() { cachedSecrets = nil }
 
     func secret(for id: String) throws -> String {
@@ -20,52 +84,94 @@ final class SecretStore {
     }
 
     func set(_ secret: String?, for id: String) throws {
-        try ConfigurationFileLock.withLock(at: ConfigurationFileLock.root.appendingPathComponent("secrets.lock")) {
+        try ConfigurationFileLock.withLock(at: lockURL) {
             // Another process may have added a pending import since our last read.
             invalidate()
-            var secrets = try read()
+            var secrets = try readLocked()
             secrets[id] = secret
             let data = try JSONEncoder().encode(secrets)
-            var status = SecItemUpdate(query as CFDictionary,
-                                       [kSecValueData as String: data] as CFDictionary)
-            if status == errSecItemNotFound {
-                var item = query
-                item[kSecValueData as String] = data
-                status = SecItemAdd(item as CFDictionary, nil)
-            }
-            guard status == errSecSuccess else { throw SecretError.operation(status) }
+            try writeSecrets(data, secretsURL)
             cachedSecrets = secrets
         }
     }
 
     private func read() throws -> [String: String] {
         if let cachedSecrets { return cachedSecrets }
-        var request = query
-        request[kSecReturnData as String] = true
-        request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound {
-            cachedSecrets = [:]
-            return [:]
+        return try ConfigurationFileLock.withLock(at: lockURL) { try readLocked() }
+    }
+
+    /// The caller holds secrets.lock, so migration and --set-key cannot overlap.
+    private func readLocked() throws -> [String: String] {
+        if let cachedSecrets { return cachedSecrets }
+        if FileManager.default.fileExists(atPath: secretsURL.path) {
+            let secrets = try decodeFile(try Data(contentsOf: secretsURL))
+            cachedSecrets = secrets
+            return secrets
         }
-        guard status == errSecSuccess else { throw SecretError.operation(status) }
-        guard let data = result as? Data,
+        return try migrateFromKeychain()
+    }
+
+    private func migrateFromKeychain() throws -> [String: String] {
+        var result = keychain.copy(service: Self.service, account: Self.account)
+        if result.status == errSecItemNotFound {
+            result = keychain.copy(service: Self.service, account: Self.rebuildAccount)
+        }
+        if result.status == errSecItemNotFound {
+            return try migrate([:])
+        }
+        guard result.status == errSecSuccess else { throw SecretError.migrationRead(result.status) }
+        guard let data = result.data,
               let secrets = try? JSONDecoder().decode([String: String].self, from: data) else {
-            throw SecretError.invalidData
+            throw SecretError.invalidKeychainData
+        }
+        return try migrate(secrets)
+    }
+
+    private func migrate(_ secrets: [String: String]) throws -> [String: String] {
+        do {
+            let data = try JSONEncoder().encode(secrets)
+            try writeSecrets(data, secretsURL)
+            let persisted = try decodeFile(try Data(contentsOf: secretsURL))
+            guard persisted == secrets else { throw SecretError.verificationFailed }
+        } catch {
+            // The Keychain remains authoritative if migration did not complete.
+            try? FileManager.default.removeItem(at: secretsURL)
+            throw error
+        }
+
+        for account in [Self.account, Self.rebuildAccount] {
+            let status = keychain.delete(service: Self.service, account: account)
+            if status != errSecSuccess, status != errSecItemNotFound {
+                NSLog("Swivel secret migration: deleting \(account) failed (error \(status)).")
+            }
         }
         cachedSecrets = secrets
         return secrets
     }
 
+    private func decodeFile(_ data: Data) throws -> [String: String] {
+        guard let secrets = try? JSONDecoder().decode([String: String].self, from: data) else {
+            throw SecretError.invalidFileData
+        }
+        return secrets
+    }
+
     private enum SecretError: LocalizedError {
-        case operation(OSStatus)
-        case invalidData
+        case migrationRead(OSStatus)
+        case invalidKeychainData
+        case invalidFileData
+        case verificationFailed
 
         var errorDescription: String? {
             switch self {
-            case .operation(let status): return "访问 CPA 与 API 钥匙串失败（错误 \(status)）。"
-            case .invalidData: return "CPA 与 API 钥匙串中的数据无法读取。"
+            case .migrationRead(let status):
+                return "迁移 CPA 与 API 密钥到文件时读取旧钥匙串失败（错误 \(status)）。"
+            case .invalidKeychainData:
+                return "旧钥匙串中的 CPA 与 API 密钥数据无法读取，尚未写入密钥文件。"
+            case .invalidFileData:
+                return "CPA 与 API 密钥文件中的数据无法读取。"
+            case .verificationFailed:
+                return "CPA 与 API 密钥文件写入后校验失败。"
             }
         }
     }

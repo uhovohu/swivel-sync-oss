@@ -402,4 +402,30 @@ struct CPAStoreSchedulingTests {
         #expect(f.records.record(key)?.balance == 12.5)
         #expect(!f.store.isRefreshingAPI)
     }
+
+    @Test func settingsDropOrderingAndPersistenceCoverCPAQuickAndAPI() throws {
+        #expect(SettingsOrdering.moving(["a", "b", "c", "d"], draggedID: "a", targetID: "c") == ["b", "c", "a", "d"])
+        #expect(SettingsOrdering.moving(["a", "b", "c", "d"], draggedID: "d", targetID: "b") == ["a", "d", "b", "c"])
+        #expect(SettingsOrdering.moving(["a", "b"], draggedID: "a", targetID: "a") == ["a", "b"])
+
+        let f = try SchedulingFixture(cpaCount: 2, apiCount: 2)
+        let quickA = QuickSource(id: "quick-a", name: "Quick A", url: "https://a.quick.invalid")
+        let quickB = QuickSource(id: "quick-b", name: "Quick B", url: "https://b.quick.invalid")
+        try f.store.save(quick: quickA, secret: "key-a")
+        try f.store.save(quick: quickB, secret: "key-b")
+
+        try f.store.reorderCPA([f.otherCPA.id, f.cpa.id])
+        try f.store.reorderQuick([quickB.id, quickA.id])
+        try f.store.reorderAPI([f.otherAPI.id, f.api.id])
+        #expect(f.store.sources.map(\.id) == [f.otherCPA.id, f.cpa.id])
+        #expect(f.store.quickSources.map(\.id) == [quickB.id, quickA.id])
+        #expect(f.store.apiSources.map(\.id) == [f.otherAPI.id, f.api.id])
+        #expect(f.manager.cpaSources().map(\.id) == [f.otherCPA.id, f.cpa.id])
+        #expect(f.manager.quickSources().map(\.id) == [quickB.id, quickA.id])
+        #expect(f.manager.apiSources().map(\.id) == [f.otherAPI.id, f.api.id])
+
+        // An incomplete drop payload cannot discard configured entries.
+        try f.store.reorderCPA([f.cpa.id])
+        #expect(f.manager.cpaSources().map(\.id) == [f.otherCPA.id, f.cpa.id])
+    }
 }

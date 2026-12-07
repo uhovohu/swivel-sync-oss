@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """agy with several Google accounts at once.
 
-Each account lives in its own home, ~/.agy-homes/<name>, with its own login
-keychain: agy keeps its login in the keychain item gemini/antigravity and
-reads it through /usr/bin/security, which follows $HOME. Everything else in
-that home links back to the real one (git, ssh, gh, ~/.gemini/config ...),
-so only the login and agy's own conversations stay per account.
+Each account lives in its own home, ~/.swivel/agy-homes/<name>, and agy follows
+$HOME to find its login there. Newer agy keeps the login in the file
+.gemini/antigravity-cli/antigravity-oauth-token; older agy kept it in the
+keychain item gemini/antigravity, read through /usr/bin/security, so each
+home also has its own login keychain. Everything else in that home links
+back to the real one (git, ssh, gh, ~/.gemini/config ...), so only the login
+and agy's own conversations stay per account.
 
   agy-account add <name>    create the account's home, then sign in
   agy-account list          accounts and the Google account each is signed in to
   agy-account login <name>  sign in without a terminal (Swivel's settings window)
+  agy-account relogin <name> replace an account's login without a terminal
+  agy-account remove <name> move an account's home to Trash and remove its command
+  agy-account migrate       move the old ~/.agy-homes directory when agy is not running
   agy-<name> [agy args]     run agy as that account
   agy-auto [agy args]       run agy as the account with the most quota left
                             for the --model's group (from Swivel's CLI page),
@@ -19,20 +24,26 @@ import base64
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 HOME = Path.home()
-ROOT = HOME / ".agy-homes"
+OLD_ROOT = HOME / ".agy-homes"
+SWIVEL_ROOT = HOME / ".swivel"
+NEW_ROOT = SWIVEL_ROOT / "agy-homes"
+ROOT = NEW_ROOT if NEW_ROOT.exists() or not OLD_ROOT.exists() else OLD_ROOT
 BIN = HOME / ".local/bin"
 AGY = BIN / "agy"
 RECORDS = HOME / "Library/Application Support/Swivel/quota-records.json"
+KEYCHAIN = "Library/Keychains/login.keychain-db"
+LOGIN_FILE = ".gemini/antigravity-cli/antigravity-oauth-token"
 
 # Per-account entries; every other entry at these levels links to the real one.
 OWN = {
-    "": {".gemini", "Library", ".agy-homes"},
+    "": {".gemini", "Library", ".swivel"},
     "Library": {"Keychains", "Preferences", "Application Support"},
     "Library/Application Support": {"antigravity"},
     ".gemini": {"antigravity-cli"},
@@ -43,10 +54,20 @@ def die(message):
     sys.exit(f"agy-account: {message}")
 
 
+def fail(message):
+    print("FAIL", message, flush=True)
+    sys.exit(1)
+
+
+def validate_name(name):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) or name in {"account", "auto"}:
+        raise ValueError("账号名只用小写字母、数字、- 和 _")
+
+
 def accounts():
     if not ROOT.is_dir():
         return []
-    return sorted(p.name for p in ROOT.iterdir() if (p / "Library/Keychains/login.keychain-db").exists())
+    return sorted(p.name for p in ROOT.iterdir() if (p / KEYCHAIN).exists() or (p / LOGIN_FILE).exists())
 
 
 def security(home, *args):
@@ -58,12 +79,78 @@ def security(home, *args):
 def unlock(home):
     """The account keychain's password is empty, and macOS locks it on every
     restart; unlocking first keeps `security` (and agy) from asking for it."""
-    keychain = home / "Library/Keychains/login.keychain-db"
+    keychain = home / KEYCHAIN
     if keychain.exists():
         security(home, "unlock-keychain", "-p", "", str(keychain))
 
 
+def reset_keychains(root):
+    """Point each account's keychain settings at its current absolute path."""
+    for home in root.iterdir():
+        keychain = home / KEYCHAIN
+        if not keychain.exists():
+            continue
+        for args in (["list-keychains", "-d", "user", "-s", str(keychain)],
+                     ["default-keychain", "-d", "user", "-s", str(keychain)],
+                     ["unlock-keychain", "-p", "", str(keychain)]):
+            result = security(home, *args)
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or f"钥匙串设置失败：{home.name}")
+
+
+def agy_is_running():
+    """Defer for old-home processes and, conservatively, any process named agy."""
+    for args in (["-f", re.escape(str(OLD_ROOT)) + r"(/|$)"], ["-x", "agy"]):
+        result = subprocess.run(["pgrep", *args], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if result.returncode == 0:
+            return True
+        if result.returncode != 1:
+            raise RuntimeError("无法检查 agy 进程")
+    return False
+
+
+def migrate():
+    """Move the whole account root without traversing any account symlinks."""
+    if not OLD_ROOT.exists() or NEW_ROOT.exists():
+        return
+    renamed = False
+    try:
+        if agy_is_running():
+            print("agy 正在运行，本次不迁移，下次启动再试", flush=True)
+            return
+        if not SWIVEL_ROOT.exists():
+            SWIVEL_ROOT.mkdir(mode=0o700)
+            SWIVEL_ROOT.chmod(0o700)
+        os.rename(OLD_ROOT, NEW_ROOT)
+        renamed = True
+        reset_keychains(NEW_ROOT)
+    except Exception as error:
+        if renamed:
+            try:
+                os.rename(NEW_ROOT, OLD_ROOT)
+            except OSError as rollback_error:
+                fail(f"{error}；迁回旧目录也失败：{rollback_error}")
+            try:
+                reset_keychains(OLD_ROOT)
+            except Exception:
+                pass
+        fail(str(error))
+
+
+class BrokenLogin(Exception):
+    """The login file is there but won't parse."""
+
+
 def email(home):
+    """The signed-in Google account, None when signed out. Reads the login
+    file first and the keychain only without one; a broken file raises."""
+    file = home / LOGIN_FILE
+    if file.exists():
+        try:
+            return json.loads(file.read_text()).get("id_token_email")
+        except (OSError, ValueError, AttributeError) as error:
+            raise BrokenLogin(f"{file} 解析失败") from error
     unlock(home)
     raw = security(home, "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w").stdout.strip()
     if raw.startswith("go-keyring-base64:"):
@@ -96,11 +183,13 @@ def run(name, args):
 
 
 def create(name):
-    """Make the account's home with its own login keychain; nothing if it exists."""
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) or name in {"account", "auto"}:
-        die("账号名只用小写字母、数字、- 和 _")
+    """Make the account's home with its own login keychain (for older agy); nothing if it exists."""
+    try:
+        validate_name(name)
+    except ValueError as error:
+        die(str(error))
     home = ROOT / name
-    keychain = home / "Library/Keychains/login.keychain-db"
+    keychain = home / KEYCHAIN
     if not keychain.exists():
         keychain.parent.mkdir(parents=True, exist_ok=True)
         ROOT.chmod(0o700)
@@ -126,17 +215,23 @@ def add(name):
     run(name, [])
 
 
-def login(name):
-    """Sign in without a terminal, for Swivel's settings window.
+class LoginFailed(Exception):
+    pass
 
-    Runs agy's own sign-in in a pseudo-terminal. Prints "URL <address>" for
-    reopening the browser (agy opens it itself), takes the authorization
-    code as a line on stdin, and ends with "OK <email>" once the login is in
-    the account's keychain. Closing stdin cancels."""
+
+class ReloginCancelled(Exception):
+    pass
+
+
+def login_flow(home):
+    """Run agy's sign-in in a pseudo-terminal and return its email.
+
+    Prints "URL <address>" for reopening the browser (agy opens it itself)
+    and takes the authorization code as a line on stdin. Closing stdin
+    cancels. The caller reports OK or FAIL so relogin can restore old login
+    files before announcing the outcome."""
     import pty
     import select
-    import signal
-    home = create(name)
     unlock(home)
     pid, fd = pty.fork()
     if pid == 0:
@@ -153,8 +248,7 @@ def login(name):
             if sys.stdin in ready:
                 line = sys.stdin.readline()
                 if not line:
-                    print("FAIL", "已取消", flush=True)
-                    sys.exit(1)
+                    raise LoginFailed("已取消")
                 if line.strip():
                     os.write(fd, line.strip().encode() + b"\r")
             if not chose and b"login method" in screen:
@@ -166,19 +260,141 @@ def login(name):
                 if found:
                     url = found.group(1).decode()
                     print("URL", url, flush=True)
-            signed_in = email(home)
+            try:
+                signed_in = email(home)
+            except BrokenLogin:
+                signed_in = None   # agy may still be writing the file
             if signed_in:
-                print("OK", signed_in, flush=True)
-                return
-        print("FAIL", "登录超时" if time.time() >= deadline else "agy 已退出", flush=True)
-        sys.exit(1)
+                return signed_in
+        raise LoginFailed("登录超时" if time.time() >= deadline else "agy 已退出")
     finally:
-        os.kill(pid, signal.SIGTERM)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def login(name):
+    """Sign in without a terminal, for Swivel's settings window."""
+    home = create(name)
+    try:
+        signed_in = login_flow(home)
+    except LoginFailed as error:
+        fail(str(error))
+    print("OK", signed_in, flush=True)
+
+
+def unlink_if_present(path):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def relogin(name):
+    """Replace a login, restoring both possible old credentials on failure."""
+    try:
+        validate_name(name)
+    except ValueError as error:
+        fail(str(error))
+    home = ROOT / name
+    if not home.exists():
+        fail(f"没有叫 {name} 的账号")
+
+    pairs = [(home / LOGIN_FILE, home / (LOGIN_FILE + ".relogin-bak")),
+             (home / KEYCHAIN, home / (KEYCHAIN + ".relogin-bak"))]
+    moved = []
+    prepared = False
+    signed_in = None
+    succeeded = False
+    failure = None
+
+    def cancelled(_signum, _frame):
+        raise ReloginCancelled()
+
+    previous_handler = signal.signal(signal.SIGTERM, cancelled)
+    try:
+        # Never overwrite a backup left by an earlier interrupted attempt.
+        for _original, backup in pairs:
+            if backup.exists() or backup.is_symlink():
+                raise OSError(f"重登备份已存在：{backup}")
+        for original, backup in pairs:
+            if original.exists() or original.is_symlink():
+                original.rename(backup)
+                moved.append((original, backup))
+        prepared = True
+        home = create(name)   # Recreate an empty keychain when the old one was moved away.
+        signed_in = login_flow(home)
+        for _original, backup in moved:
+            unlink_if_present(backup)
+        unlink_if_present(home / ".paused")
+        succeeded = True
+    except LoginFailed as error:
+        failure = str(error)
+    except ReloginCancelled:
+        failure = "已取消"
+    except SystemExit as error:
+        failure = str(error.code) if isinstance(error.code, str) else "无法准备重新登录"
+    except Exception as error:
+        failure = str(error)
+    finally:
+        if not succeeded:
+            restore_errors = []
+            if prepared:
+                # These are only files created by this attempt; unlink never follows links.
+                for original, _backup in pairs:
+                    try:
+                        unlink_if_present(original)
+                    except OSError as error:
+                        restore_errors.append(str(error))
+            for original, backup in moved:
+                try:
+                    unlink_if_present(original)
+                    if backup.exists() or backup.is_symlink():
+                        backup.rename(original)
+                except OSError as error:
+                    restore_errors.append(str(error))
+            if restore_errors:
+                failure = (failure + "；" if failure else "") + "恢复旧登录失败：" + "；".join(restore_errors)
+        signal.signal(signal.SIGTERM, previous_handler)
+
+    if failure is not None:
+        fail(failure)
+    print("OK", signed_in, flush=True)
+
+
+def remove(name):
+    """Move the account directory itself to Trash without traversing its links."""
+    try:
+        validate_name(name)
+        home = ROOT / name
+        if not home.exists():
+            raise ValueError(f"没有叫 {name} 的账号")
+        trash = HOME / ".Trash"
+        trash.mkdir(parents=True, exist_ok=True)
+        destination = trash / f"agy-{name}"
+        if destination.exists() or destination.is_symlink():
+            destination = trash / f"agy-{name}-{time.strftime('%Y%m%d-%H%M%S')}"
+            suffix = 2
+            while destination.exists() or destination.is_symlink():
+                destination = trash / f"agy-{name}-{time.strftime('%Y%m%d-%H%M%S')}-{suffix}"
+                suffix += 1
+        os.rename(home, destination)
+        command = BIN / f"agy-{name}"
+        if command.is_symlink():
+            command.unlink()
+        print("OK", flush=True)
+    except Exception as error:
+        fail(str(error))
 
 
 def list_accounts():
     for name in accounts():
-        print(f"agy-{name}\t{email(ROOT / name) or '未登录'}")
+        try:
+            status = email(ROOT / name) or "未登录"
+        except BrokenLogin as error:
+            status = str(error)
+        print(f"agy-{name}\t{status}")
 
 
 def models(name):
@@ -249,6 +465,12 @@ def main():
         add(args[1])
     elif args[:1] == ["login"] and len(args) == 2:
         login(args[1])
+    elif args[:1] == ["relogin"] and len(args) == 2:
+        relogin(args[1])
+    elif args[:1] == ["remove"] and len(args) == 2:
+        remove(args[1])
+    elif args == ["migrate"]:
+        migrate()
     elif args[:1] == ["list"]:
         list_accounts()
     else:

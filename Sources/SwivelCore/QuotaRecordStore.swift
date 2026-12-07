@@ -14,7 +14,7 @@ struct QuotaRecord: Codable, Equatable {
     /// Why the last attempt failed; nil after a success.
     var error: String?
 
-    // Subscription quota (Claude page accounts and CPA accounts).
+    // Subscription quota (Claude/CPA accounts and API subscriptions).
     var plan: String?
     var groups: [CPAQuotaGroup]?
     var overageActive: Bool?
@@ -30,7 +30,7 @@ struct QuotaRecord: Codable, Equatable {
     var permanentBalance: Double?
     var cpaTodayCost: Double?
     var cpaCost: Double?
-    /// OpenCode Go's rolling/weekly/monthly windows, shown as progress bars.
+    /// OpenCode Go or DeepRelay subscription windows, shown as progress bars.
     var subscriptionWindows: [CPAQuotaBucket]?
 
     mutating func acceptQuota(_ data: CPAQuotaData) {
@@ -163,7 +163,7 @@ struct QuotaRecordFile: Codable, Equatable {
     }
 
     func orderedAPIServiceKinds(in sources: [APISource]) -> [APIKind] {
-        let available = Set(sources.map(\.kind)).subtracting([.opencode])
+        let available = Set(sources.map(\.kind)).subtracting([.opencode, .deeprelay])
         var seen: Set<APIKind> = []
         return ((apiServiceOrder ?? []).compactMap(APIKind.init(rawValue:)) + sources.map(\.kind))
             .filter { available.contains($0) && seen.insert($0).inserted }
@@ -271,6 +271,10 @@ final class QuotaRecordStore: ObservableObject {
 
     func update(_ key: String, _ change: (inout QuotaRecord) -> Void) {
         mutate { change(&$0.records[key, default: QuotaRecord()]) }
+    }
+
+    func remove(_ key: String) {
+        mutate { $0.records[key] = nil }
     }
 
     /// All changes go through here: one publish and one save per change.

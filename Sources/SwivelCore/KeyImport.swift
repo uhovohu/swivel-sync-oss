@@ -25,7 +25,7 @@ enum KeyImport {
 
     nonisolated static let usage = """
     用法：
-      … | Swivel --set-key api <ollama|deepseek|openai|claude|opencode> <名称> [--day 每月发放日] [--amount 每期金额] [--cpa-upstream 上游名]
+      … | Swivel --set-key api <ollama|deepseek|openai|claude|opencode|deeprelay> <名称> [--day 每月发放日] [--amount 每期金额] [--cpa-upstream 上游名]
       Swivel --set-key api gemini <名称> [--balance 美元余额] [--expires YYYY-MM-DD] [--cpa-upstream 上游名]
       Swivel --set-key api exa <名称> [--balance 永久额度] [--amount 每月赠额]
       Swivel --set-key api parallel <名称> [--expires YYYY-MM-DD]
@@ -53,7 +53,8 @@ enum KeyImport {
             guard positional.count == 3 else { throw UsageError(usage) }
             let kinds: [String: APIKind] = ["ollama": .ollama, "deepseek": .deepseek,
                                             "openai": .openAI, "claude": .claudeGrant, "gemini": .gemini,
-                                            "exa": .exa, "parallel": .parallel, "opencode": .opencode]
+                                            "exa": .exa, "parallel": .parallel, "opencode": .opencode,
+                                            "deeprelay": .deeprelay]
             guard let kind = kinds[positional[1].lowercased()] else { throw UsageError(usage) }
             let allowed: Set<String>
             switch kind {

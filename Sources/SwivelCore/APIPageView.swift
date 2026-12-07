@@ -6,7 +6,7 @@ struct APIPageView: View {
     let openSettings: () -> Void
 
     var body: some View {
-        let subscriptions = store.apiSources.filter { $0.kind == .opencode }
+        let subscriptions = store.apiSources.filter { $0.kind.isSubscription }
         let groups = apiGroups
         let results = store.apiResults
         QuotaPageScrollView(style: style) {
@@ -29,7 +29,7 @@ struct APIPageView: View {
                 if store.apiSources.isEmpty {
                     VStack(spacing: style.emptySpacing) {
                         Text("还没有配置 API").foregroundStyle(.secondary)
-                        Button("打开 API 设置…", action: openSettings)
+                        Button("打开设置…", action: openSettings)
                     }
                     .font(style.detailFont)
                     .frame(maxWidth: .infinity)
@@ -62,15 +62,17 @@ struct APIPageView: View {
 
     private func subscriptionAccount(source: APISource, result: APIBalance?) -> CPAAccountQuota {
         let buckets = result?.subscriptionWindows ?? []
-        return CPAAccountQuota(id: source.id, kind: source.kind.rawValue, email: source.name, plan: "Go",
+        let balanceNote = source.kind == .deeprelay ? result?.balance.map { String(format: "$%.2f", $0) } : nil
+        return CPAAccountQuota(id: source.id, kind: source.kind.rawValue, email: source.name,
+                               plan: result?.plan ?? (source.kind == .opencode ? "Go" : nil),
                                groups: buckets.isEmpty ? [] : [CPAQuotaGroup(name: "", buckets: buckets)],
                                error: result?.error, fetchedAt: store.apiQueryTime(id: source.id),
-                               cooldowns: result?.cooldowns ?? [])
+                               cooldowns: result?.cooldowns ?? [], hoverNote: balanceNote)
     }
 
     private func moveSubscription(id: String, offset: Int) {
         let sources = store.apiSources
-        let indices = sources.indices.filter { sources[$0].kind == .opencode }
+        let indices = sources.indices.filter { sources[$0].kind.isSubscription }
         guard let from = indices.firstIndex(where: { sources[$0].id == id }),
               indices.indices.contains(from + offset) else { return }
         try? store.moveAPI(id: id, offset: indices[from + offset] - indices[from])

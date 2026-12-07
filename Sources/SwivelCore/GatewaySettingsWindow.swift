@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The gateway list and its keys. Shared by the settings window and the
-/// popover's row menu; the Keychain is read only when the window opens or a
+/// popover's row menu; the secrets file is read only when the window opens or a
 /// key is needed.
 @MainActor
 final class GatewaySettingsModel: ObservableObject {
@@ -34,7 +34,7 @@ final class GatewaySettingsModel: ObservableObject {
             secrets = read
         } catch {
             secrets = [:]
-            secretError = "无法读取钥匙串：\(error.localizedDescription)"
+            secretError = "无法读取密钥文件：\(error.localizedDescription)"
         }
     }
 
@@ -53,6 +53,14 @@ final class GatewaySettingsModel: ObservableObject {
         onChange()
     }
 
+    func reorder(_ ids: [String]) throws {
+        try update { list in
+            guard let reordered = SettingsOrdering.reorder(list, ids: ids) else { return }
+            list = reordered
+        }
+    }
+
+    /// Used by the main popover's existing per-item ordering commands.
     func move(_ id: String, by offset: Int) throws {
         try update { list in
             guard let i = list.firstIndex(where: { $0.id == id }), list.indices.contains(i + offset) else { return }
@@ -105,58 +113,59 @@ struct GatewayDraft: Identifiable {
 }
 
 @MainActor
-private struct GatewaySettingsView: View {
+struct GatewaySettingsView: View {
     @ObservedObject var model: GatewaySettingsModel
+    @State private var reorder = SettingsReorderState()
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if let error = model.secretError {
-                    Text(error).font(.system(size: 12)).foregroundStyle(Color(.systemOrange))
-                }
-                Text("Gateway（第三方推理）").font(.system(size: 12)).foregroundStyle(.secondary)
-                VStack(spacing: 0) {
-                    if model.gateways.isEmpty {
-                        HStack { Text("还没有添加 Gateway").foregroundStyle(.secondary); Spacer() }
-                            .font(.system(size: 12)).padding(10)
-                    }
-                    ForEach(Array(model.gateways.enumerated()), id: \.element.id) { index, gateway in
-                        if index > 0 { Divider() }
-                        row(gateway, index: index)
-                    }
-                }
-                .background(RoundedRectangle(cornerRadius: 8).stroke(Color(.separatorColor)))
-                Button("添加 Gateway…") { model.draft = GatewayDraft() }
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsSectionTitle("Gateway（第三方推理）")
+                .padding(.top, 20)
+                .padding(.bottom, 6)
+            if let error = model.secretError {
+                Text(error)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color(.systemOrange))
+                    .padding(.bottom, 6)
             }
-            .padding(18)
+            SettingsGroup {
+                let gateways = SettingsOrdering.reorder(
+                    model.gateways, ids: reorder.orderedIDs ?? model.gateways.map(\.id)
+                ) ?? model.gateways
+                ForEach(Array(gateways.enumerated()), id: \.element.id) { index, gateway in
+                    if index > 0 { Divider() }
+                    row(gateway)
+                }
+                if !model.gateways.isEmpty { Divider() }
+                SettingsAddRow(title: "添加 Gateway…") { model.draft = GatewayDraft() }
+            }
         }
-        .frame(width: 560, height: min(420, 100 + CGFloat(max(1, model.gateways.count)) * 58
-                                       + (model.secretError == nil ? 0 : 40)))
+        .padding(.horizontal, 26)
+        .padding(.bottom, 22)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .sheet(item: $model.draft) { draft in
             GatewayForm(model: model, draft: draft)
         }
     }
 
-    private func row(_ gateway: Gateway, index: Int) -> some View {
-        HStack(spacing: 8) {
+    private func row(_ gateway: Gateway) -> some View {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(gateway.name).font(.system(size: 13))
+                HStack(spacing: 8) {
+                    Text(gateway.name).font(.system(size: 13))
+                    status(gateway.id)
+                }
                 let secret = model.secrets[gateway.id] ?? ""
                 Text(gateway.baseURL + (secret.isEmpty ? " · 未读取密钥" : " · 密钥尾号 \(secret.suffix(4))"))
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle).help(gateway.baseURL)
             }
             Spacer(minLength: 4)
-            status(gateway.id)
-            HStack(spacing: 5) {
-                Button { perform { try model.move(gateway.id, by: -1) } } label: { Image(systemName: "chevron.up") }
-                    .disabled(index == 0).help("上移").accessibilityLabel("上移")
-                Button { perform { try model.move(gateway.id, by: 1) } } label: { Image(systemName: "chevron.down") }
-                    .disabled(index == model.gateways.count - 1).help("下移").accessibilityLabel("下移")
-                Button("编辑…") {
+            HStack(spacing: 12) {
+                SettingsIconButton("square.and.pencil", help: "编辑") {
                     model.draft = GatewayDraft(gateway: gateway, secret: model.secrets[gateway.id] ?? "")
                 }
-                Button {
+                SettingsIconButton("trash", help: "删除") {
                     if model.manager.activeGateway() == gateway.id {
                         Dialogs.alert("不能删除正在使用的 Gateway", style: .informational, detail: "先切到别的 Gateway 或 Claude 账号，再删除。")
                         return
@@ -164,20 +173,21 @@ private struct GatewaySettingsView: View {
                     guard Dialogs.confirm(title: "删除 Gateway「\(gateway.name)」？", message: "会移除它的配置和密钥。",
                                           confirmTitle: "删除") else { return }
                     perform { try model.remove(gateway.id) }
-                } label: { Image(systemName: "trash") }
-                    .help("删除").accessibilityLabel("删除")
+                }
             }
-            .controlSize(.small)
         }
-        .padding(.horizontal, 10).padding(.vertical, 9)
+        .settingsRow()
+        .settingsReorderable(id: gateway.id, ids: model.gateways.map(\.id), state: $reorder) { ids in
+            perform { try model.reorder(ids) }
+        }
     }
 
     @ViewBuilder
     private func status(_ id: String) -> some View {
         if let check = model.checks[id] {
             Text(check.1 ? "已连接" : check.0)
-                .foregroundStyle(check.1 ? Color(.systemGreen) : Color(.systemOrange))
-                .font(.system(size: 11)).lineLimit(1).frame(maxWidth: 105).help(check.0)
+                .foregroundStyle(.secondary)
+                .font(.system(size: 11)).lineLimit(1).frame(maxWidth: 160).help(check.0)
         } else {
             Text("尚未测试").foregroundStyle(Color.secondary).font(.system(size: 11))
         }
@@ -219,7 +229,7 @@ private struct GatewayForm: View {
             }
             .textFieldStyle(.roundedBorder)
             .disabled(isTesting)
-            Text(message ?? validationError ?? "密钥保存在 Mac 钥匙串中。")
+            Text(message ?? validationError ?? "密钥保存在 ~/.swivel/secrets.json 中。")
                 .font(.system(size: 12))
                 .foregroundStyle(message == nil ? Color.secondary
                                  : (scheme != nil ? Color(.systemGreen) : Color(.systemOrange)))
@@ -274,17 +284,5 @@ private struct GatewayForm: View {
         } catch {
             message = error.localizedDescription
         }
-    }
-}
-
-/// Keeps a single native Gateway settings window alive.
-@MainActor
-final class GatewaySettingsWindow {
-    private let managed = ManagedWindow()
-
-    func show(model: GatewaySettingsModel, addNew: Bool = false) {
-        model.reload()
-        if addNew { model.draft = GatewayDraft() }
-        managed.show(title: "Gateway 设置") { GatewaySettingsView(model: model) }
     }
 }

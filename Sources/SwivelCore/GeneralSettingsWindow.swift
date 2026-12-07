@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Swivel Sync: the "通用设置" window — login item and menu bar icon style.
+/// Login item and menu bar icon style controls for the General settings page.
 @MainActor
 final class GeneralSettingsModel: ObservableObject {
     @Published var loginItemEnabled = LoginItemManager.isEnabled
@@ -38,13 +38,11 @@ final class GeneralSettingsModel: ObservableObject {
     }
 }
 
-private struct GeneralSettingsView: View {
+struct GeneralSettingsView: View {
     @ObservedObject var model: GeneralSettingsModel
 
     var body: some View {
-        // A plain VStack, like 同步设置: a grouped Form scrolls and so has
-        // no natural height, which leaves the hosted window empty.
-        VStack(alignment: .leading, spacing: 14) {
+        SettingsGroup {
             HStack {
                 Text("开机启动")
                 Spacer()
@@ -55,6 +53,7 @@ private struct GeneralSettingsView: View {
                 .toggleStyle(.switch)
                 .labelsHidden()
             }
+            .settingsRow()
             Divider()
             HStack {
                 Text("菜单栏图标")
@@ -71,9 +70,10 @@ private struct GeneralSettingsView: View {
                 .labelsHidden()
                 .fixedSize()
             }
+            .settingsRow()
         }
-        .padding(18)
-        .frame(width: 360)
+        .font(.system(size: 13))
+        .settingsPageContent()
     }
 
     private func iconLabel(_ style: MenuBarIconStyle) -> some View {
@@ -83,22 +83,6 @@ private struct GeneralSettingsView: View {
                 Image(nsImage: image)
             }
             Text(name)
-        }
-    }
-}
-
-/// Owns the single settings window.
-@MainActor
-final class GeneralSettingsWindow {
-    private let managed = ManagedWindow()
-    private var model: GeneralSettingsModel?
-
-    func show(onIconChange: @escaping () -> Void) {
-        model?.reload()
-        managed.show(title: "通用设置") {
-            let model = GeneralSettingsModel(onIconChange: onIconChange)
-            self.model = model
-            return GeneralSettingsView(model: model)
         }
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-/// Serializes the CLI and app's small configuration/keychain transactions.
+/// Serializes the CLI and app's small configuration/secret-file transactions.
 enum ConfigurationFileLock {
     static var root: URL {
         FileManager.default.homeDirectoryForCurrentUser

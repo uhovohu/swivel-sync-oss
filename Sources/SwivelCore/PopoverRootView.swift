@@ -143,6 +143,7 @@ struct PopoverRootView: View {
         }
         .overlay(alignment: .trailing) {
             HStack(spacing: 8) {
+                headerIcons
                 // Oldest query time among the accounts, like a CPA group's.
                 if let date = model.oldestQueryTime {
                     Text(QuotaRecordStore.clock(date))
@@ -150,8 +151,8 @@ struct PopoverRootView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .fixedSize()
+                        .padding(.trailing, style.rightInset)
                 }
-                headerIcons
             }
         }
         .padding(.leading, style.leftMargin)
@@ -197,8 +198,7 @@ struct PopoverRootView: View {
                 .padding(.top, 2)
                 .padding(.bottom, 8)
 
-            // Like the CLI/CPA/API pages: shown once a gateway is configured;
-            // 「Gateway 设置…」 in the gear menu is the way to add the first one.
+            // Like the CLI/CPA/API pages: shown once a gateway is configured.
             if !model.gateways.isEmpty {
                 Divider().padding(.horizontal, 12)
                 gatewaySection
@@ -368,12 +368,7 @@ struct PopoverRootView: View {
 
     private var settingsMenu: some View {
         Menu {
-            Button("通用设置…", action: actions.generalSettings)
-            Button("同步设置…", action: actions.syncSettings)
-            Button("CLI 设置…", action: actions.localSettings)
-            Button("CPA 设置…", action: actions.cpaSettings)
-            Button("API 设置…", action: actions.apiSettings)
-            Button("Gateway 设置…", action: actions.gatewaySettings)
+            Button("设置…", action: actions.settings)
             Divider()
             Button("帮助与文档", action: actions.help)
             Button("关于", action: actions.about)

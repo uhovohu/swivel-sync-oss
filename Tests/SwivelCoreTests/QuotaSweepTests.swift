@@ -61,4 +61,18 @@ struct QuotaSweepTests {
         #expect(tracker.takeCompleted().isEmpty)
     }
 
+    @Test @MainActor func removingARecordPreservesOtherAccountsAndPersists() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("quota-remove-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("quota-records.json")
+        let records = QuotaRecordStore(url: url)
+        records.update("local/agy:old") { $0.plan = "Pro" }
+        records.update("local/agy:keep") { $0.plan = "Ultra" }
+        records.remove("local/agy:old")
+        #expect(records.record("local/agy:old") == nil)
+        #expect(records.record("local/agy:keep")?.plan == "Ultra")
+        #expect(QuotaRecordStore(url: url).record("local/agy:old") == nil)
+        #expect(QuotaRecordStore(url: url).record("local/agy:keep")?.plan == "Ultra")
+    }
+
 }

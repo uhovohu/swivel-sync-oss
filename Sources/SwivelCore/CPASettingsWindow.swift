@@ -28,14 +28,16 @@ final class CPASettingsModel: ObservableObject {
         secrets = [:]
         secretError = nil
         connectionChecks = [:]
-        let ids = section == .cpa ? store.sources.map(\.id) : store.apiSources.filter(\.kind.requiresSecret).map(\.id)
-        // All credentials share one Keychain item: drop the cache once, then
+        let ids = section == .cpa
+            ? store.sources.map(\.id) + store.quickSources.map(\.id)
+            : store.apiSources.filter(\.kind.requiresSecret).map(\.id)
+        // All credentials share one secrets file: drop the cache once, then
         // every source reads from the same fresh copy.
         for (index, id) in ids.enumerated() {
             do {
                 secrets[id] = try store.secret(for: id, fresh: index == 0)
             } catch {
-                secretError = "无法读取钥匙串：\(error.localizedDescription)"
+                secretError = "无法读取密钥文件：\(error.localizedDescription)"
                 break
             }
         }
@@ -50,6 +52,12 @@ final class CPASettingsModel: ObservableObject {
     func save(api: APISource, secret: String?) throws {
         try saveCurrent(id: api.id, secret: secret) {
             try store.save(api: api, secret: secret)
+        }
+    }
+
+    func save(quick: QuickSource, secret: String) throws {
+        try saveCurrent(id: quick.id, secret: secret) {
+            try store.save(quick: quick, secret: secret)
         }
     }
 
@@ -68,7 +76,6 @@ final class CPASettingsModel: ObservableObject {
         catch { Dialogs.alert("无法保存设置", style: .warning, detail: error.localizedDescription) }
     }
 }
-
 private struct CPASettingsCPADraft: Identifiable, Equatable {
     var id: String
     var name: String
@@ -121,48 +128,52 @@ enum SettingsSection: Equatable {
 }
 
 @MainActor
-private struct CPASettingsView: View {
+struct CPASettingsView: View {
     @ObservedObject var model: CPASettingsModel
     @ObservedObject var store: CPAStore
     let openCPASettings: () -> Void
     @State private var cpaDraft: CPASettingsCPADraft?
     @State private var apiDraft: CPASettingsAPIDraft?
+    @State private var cpaReorder = SettingsReorderState()
+    @State private var apiReorder = SettingsReorderState()
 
     var body: some View {
         let isCPA = model.section == .cpa
-        // No scroll view: the window grows with the list so every row shows.
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 0) {
             if let error = model.secretError {
-                Text(error).font(.system(size: 12)).foregroundStyle(Color(.systemOrange))
+                Text(error)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color(.systemOrange))
+                    .padding(.bottom, 6)
             }
-            Text(isCPA ? "CPA（订阅额度）" : "API 余额").font(.system(size: 12)).foregroundStyle(.secondary)
-            VStack(spacing: 0) {
+            SettingsGroup {
                 if isCPA {
                     let results = store.cpaResults
-                    if store.sources.isEmpty { emptyRow("还没有添加 CPA") }
-                    ForEach(Array(store.sources.enumerated()), id: \.element.id) { index, source in
+                    let sources = SettingsOrdering.reorder(
+                        store.sources, ids: cpaReorder.orderedIDs ?? store.sources.map(\.id)
+                    ) ?? store.sources
+                    ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
                         if index > 0 { Divider() }
-                        cpaRow(source, index: index, result: results[source.id])
+                        cpaRow(source, result: results[source.id])
                     }
+                    if !store.sources.isEmpty { Divider() }
+                    SettingsAddRow(title: "添加 CPA…") { cpaDraft = CPASettingsCPADraft() }
                 } else {
                     let results = store.apiResults
-                    if store.apiSources.isEmpty { emptyRow("还没有添加 API") }
-                    ForEach(Array(store.apiSources.enumerated()), id: \.element.id) { index, source in
+                    let sources = SettingsOrdering.reorder(
+                        store.apiSources, ids: apiReorder.orderedIDs ?? store.apiSources.map(\.id)
+                    ) ?? store.apiSources
+                    ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
                         if index > 0 { Divider() }
-                        apiRow(source, index: index, result: results[source.id])
+                        apiRow(source, result: results[source.id])
                     }
+                    if !store.apiSources.isEmpty { Divider() }
+                    SettingsAddRow(title: "添加 API…") { apiDraft = CPASettingsAPIDraft() }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: 8).stroke(Color(.separatorColor)))
-            if isCPA {
-                Button("添加 CPA…") { cpaDraft = CPASettingsCPADraft() }
-            } else {
-                Button("添加 API…") { apiDraft = CPASettingsAPIDraft() }
-            }
         }
-        .padding(18)
-        .frame(width: 560, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
+        .font(.system(size: 13))
+        .settingsPageContent(bottom: isCPA ? 0 : 22)
         .sheet(item: $cpaDraft) { draft in
             CPASettingsCPAForm(model: model, draft: draft)
         }
@@ -171,30 +182,28 @@ private struct CPASettingsView: View {
         }
     }
 
-    private func emptyRow(_ text: String) -> some View {
-        HStack { Text(text).foregroundStyle(.secondary); Spacer() }
-            .font(.system(size: 12)).padding(10)
-    }
-
-    private func cpaRow(_ source: CPASource, index: Int, result: CPAResult?) -> some View {
-        HStack(spacing: 8) {
+    private func cpaRow(_ source: CPASource, result: CPAResult?) -> some View {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(source.name).font(.system(size: 13))
+                HStack(spacing: 8) {
+                    Text(source.name).font(.system(size: 13))
+                    connectionStatus(id: source.id, error: result?.error,
+                                     hasResult: result?.fetchedAt != nil)
+                }
                 Text(cpaDetail(source, result: result)).font(.system(size: 11)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle).help(source.baseURL)
             }
             Spacer(minLength: 4)
-            connectionStatus(id: source.id, error: result?.error,
-                             hasResult: result?.fetchedAt != nil)
-            rowActions(index: index, count: store.sources.count,
-                       move: { offset in model.perform { try store.moveCPA(id: source.id, offset: offset) } },
-                       edit: { cpaDraft = CPASettingsCPADraft(source: source, secret: model.secrets[source.id] ?? "") },
+            rowActions(edit: { cpaDraft = CPASettingsCPADraft(source: source, secret: model.secrets[source.id] ?? "") },
                        remove: {
                 guard Dialogs.confirm(title: "删除 CPA「\(source.name)」？", message: "会移除这台 CPA 的配置和管理密钥。", confirmTitle: "删除") else { return }
                 model.perform { try store.removeCPA(id: source.id) }
             })
         }
-        .padding(.horizontal, 10).padding(.vertical, 9)
+        .settingsRow()
+        .settingsReorderable(id: source.id, ids: store.sources.map(\.id), state: $cpaReorder) { ids in
+            model.perform { try store.reorderCPA(ids) }
+        }
     }
 
     private func cpaDetail(_ source: CPASource, result: CPAResult?) -> String {
@@ -207,43 +216,46 @@ private struct CPASettingsView: View {
         return "\(source.baseURL) · 账号数未知"
     }
 
-    private func apiRow(_ source: APISource, index: Int, result: APIBalance?) -> some View {
-        HStack(spacing: 8) {
+    private func apiRow(_ source: APISource, result: APIBalance?) -> some View {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(source.name).font(.system(size: 13))
+                HStack(spacing: 8) {
+                    Text(source.kind.title).font(.system(size: 13))
+                    Text(source.name).font(.system(size: 11)).foregroundStyle(.secondary)
+                    connectionStatus(id: source.id, error: result?.error, hasResult: result != nil)
+                }
                 Text(apiDetail(source)).font(.system(size: 11)).foregroundStyle(.secondary)
                     .lineLimit(2)
             }
             Spacer(minLength: 4)
-            connectionStatus(id: source.id, error: result?.error,
-                             hasResult: result != nil)
-            rowActions(index: index, count: store.apiSources.count,
-                       move: { offset in model.perform { try store.moveAPI(id: source.id, offset: offset) } },
-                       edit: { apiDraft = CPASettingsAPIDraft(source: source, secret: model.secrets[source.id] ?? "") },
+            rowActions(edit: { apiDraft = CPASettingsAPIDraft(source: source, secret: model.secrets[source.id] ?? "") },
                        remove: {
                 let message = source.kind.requiresSecret ? "会移除这条 API 的配置和密钥。" : "会移除这条 API 的配置。"
                 guard Dialogs.confirm(title: "删除 API「\(source.name)」？", message: message, confirmTitle: "删除") else { return }
                 model.perform { try store.removeAPI(id: source.id) }
             })
         }
-        .padding(.horizontal, 10).padding(.vertical, 9)
+        .settingsRow()
+        .settingsReorderable(id: source.id, ids: store.apiSources.map(\.id), state: $apiReorder) { ids in
+            model.perform { try store.reorderAPI(ids) }
+        }
     }
 
     private func apiDetail(_ source: APISource) -> String {
         switch source.kind {
         case .gemini:
             let count = source.cpaBilling.count
-            return count == 0 ? "Gemini · 未选 CPA 上游" : "Gemini · 已选 \(count) 条 CPA 上游"
+            return count == 0 ? "未选 CPA 上游" : "已选 \(count) 条 CPA 上游"
         case .exa:
             let amount = source.grantAmount.map { "$\($0.formatted(.number.precision(.fractionLength(0...2))))" } ?? "—"
-            return "Exa · 本地记账 · 每月 \(amount)"
+            return "本地记账 · 每月 \(amount)"
         case .parallel:
-            return "Parallel · 官方接口"
+            return "官方接口"
         default:
             break
         }
         let secret = model.secrets[source.id] ?? ""
-        var detail = source.kind.title + (secret.isEmpty ? " · 未读取密钥" : " · 密钥尾号 \(secret.suffix(4))")
+        var detail = secret.isEmpty ? "未读取密钥" : "密钥尾号 \(secret.suffix(4))"
         if source.kind == .openAI || source.kind == .claudeGrant, let day = source.grantDay, let amount = source.grantAmount {
             detail += " · 每月 \(day) 号发 $\(amount.formatted(.number.precision(.fractionLength(0...2))))"
         }
@@ -253,14 +265,14 @@ private struct CPASettingsView: View {
     @ViewBuilder
     private func connectionStatus(id: String, error: String?, hasResult: Bool) -> some View {
         if let error = error {
-            Text(error).foregroundStyle(Color(.systemOrange))
-                .font(.system(size: 11)).lineLimit(1).frame(maxWidth: 105).help(error)
+            Text(error).foregroundStyle(.secondary)
+                .font(.system(size: 11)).lineLimit(1).frame(maxWidth: 140).help(error)
         } else if hasResult {
-            Text("已连接").foregroundStyle(Color(.systemGreen)).font(.system(size: 11))
+            Text("已连接").foregroundStyle(.secondary).font(.system(size: 11))
         } else if let check = model.connectionChecks[id] {
             Text("已连接")
-                .foregroundStyle(Color(.systemGreen))
-                .font(.system(size: 11)).lineLimit(1).frame(maxWidth: 105).help(check.message)
+                .foregroundStyle(.secondary)
+                .font(.system(size: 11)).lineLimit(1).frame(maxWidth: 140).help(check.message)
         } else {
             Text("尚未查询")
                 .foregroundStyle(Color.secondary)
@@ -268,18 +280,11 @@ private struct CPASettingsView: View {
         }
     }
 
-    private func rowActions(index: Int, count: Int, move: @escaping (Int) -> Void,
-                            edit: @escaping () -> Void, remove: @escaping () -> Void) -> some View {
-        HStack(spacing: 5) {
-            Button { move(-1) } label: { Image(systemName: "chevron.up") }
-                .disabled(index == 0).help("上移").accessibilityLabel("上移")
-            Button { move(1) } label: { Image(systemName: "chevron.down") }
-                .disabled(index == count - 1).help("下移").accessibilityLabel("下移")
-            Button("编辑…", action: edit)
-            Button { remove() } label: { Image(systemName: "trash") }
-                .help("删除").accessibilityLabel("删除")
+    private func rowActions(edit: @escaping () -> Void, remove: @escaping () -> Void) -> some View {
+        HStack(spacing: 12) {
+            SettingsIconButton("square.and.pencil", help: "编辑", action: edit)
+            SettingsIconButton("trash", help: "删除", action: remove)
         }
-        .controlSize(.small)
     }
 }
 
@@ -333,7 +338,7 @@ private struct CPASettingsCPAForm: View {
     }
 
     private var feedback: some View {
-        Text(message ?? validationError ?? "管理密钥保存在 Mac 钥匙串中。")
+        Text(message ?? validationError ?? "管理密钥保存在 ~/.swivel/secrets.json 中。")
             .font(.system(size: 12))
             .foregroundStyle(message == nil ? Color.secondary : (succeeded ? Color(.systemGreen) : Color(.systemOrange)))
             .fixedSize(horizontal: false, vertical: true)
@@ -370,7 +375,6 @@ private struct CPASettingsCPAForm: View {
         } catch { succeeded = false; message = error.localizedDescription }
     }
 }
-
 @MainActor
 private struct CPASettingsAPIForm: View {
     @ObservedObject var model: CPASettingsModel
@@ -482,7 +486,7 @@ private struct CPASettingsAPIForm: View {
                 billingSection
                     .disabled(isTesting)
             }
-            if let feedback = message ?? validationError ?? (draft.kind.requiresSecret ? "API 密钥保存在 Mac 钥匙串中。" : nil) {
+            if let feedback = message ?? validationError ?? (draft.kind.requiresSecret ? "API 密钥保存在 ~/.swivel/secrets.json 中。" : nil) {
                 Text(feedback)
                     .font(.system(size: 12))
                     .foregroundStyle(message == nil ? Color.secondary : (succeeded ? Color(.systemGreen) : Color(.systemOrange)))
@@ -672,34 +676,5 @@ private struct CPASettingsAPIForm: View {
             }
             dismiss()
         } catch { succeeded = false; message = error.localizedDescription }
-    }
-}
-
-/// Keeps a single native settings window alive, like SyncSettingsWindow.
-@MainActor
-final class SettingsWindow {
-    private let section: SettingsSection
-    private let managed = ManagedWindow()
-    private var model: CPASettingsModel?
-
-    init(section: SettingsSection) { self.section = section }
-
-    /// A closed window reads nothing; `show` reloads when it reopens.
-    func reloadIfOpen() {
-        guard managed.isOpen else { return }
-        model?.reload()
-    }
-
-    func show(store: CPAStore, openCPASettings: @escaping () -> Void = {}) {
-        if let model {
-            model.reload()
-        } else {
-            model = CPASettingsModel(store: store, section: section)
-        }
-        let model = model!
-        let title = section == .cpa ? "CPA 设置" : "API 设置"
-        managed.show(title: title) {
-            CPASettingsView(model: model, store: store, openCPASettings: openCPASettings)
-        }
     }
 }

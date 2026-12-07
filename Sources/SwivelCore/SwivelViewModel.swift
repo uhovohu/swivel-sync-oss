@@ -45,14 +45,13 @@ struct UIActions {
     var syncNow: () -> Void = {}
     var syncPreview: () -> Void = {}
     var syncSettings: () -> Void = {}
-    var generalSettings: () -> Void = {}
+    var settings: () -> Void = {}
     var localSettings: () -> Void = {}
     var cpaSettings: () -> Void = {}
     var apiSettings: () -> Void = {}
     // Gateways
     var switchToGateway: (String) -> Void = { _ in }
     var addGateway: () -> Void = {}
-    var gatewaySettings: () -> Void = {}
     var renameGateway: (String) -> Void = { _ in }
     var moveGateway: (_ id: String, _ offset: Int) -> Void = { _, _ in }
     var setGatewayColor: (_ id: String, _ hex: String?) -> Void = { _, _ in }

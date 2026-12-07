@@ -56,7 +56,7 @@ struct CPAPageView: View {
                          isQuerying: localStore.isQuerying, refresh: localStore.refresh,
                          toggle: { id in
                              do { try localStore.disable(id) }
-                             catch { Dialogs.alert("保存 CLI 设置失败", style: .warning, detail: error.localizedDescription) }
+                             catch { Dialogs.alert("保存 CLI 账号选择失败", style: .warning, detail: error.localizedDescription) }
                          })
         }
     }
@@ -67,7 +67,7 @@ struct CPAPageView: View {
                 if groups.isEmpty {
                     VStack(spacing: style.emptySpacing) {
                         Text(page == "CLI" ? "还没有启用 CLI 登录" : "还没有配置 CPA").foregroundStyle(.secondary)
-                        Button("打开 \(page) 设置…", action: openSettings)
+                        Button("打开设置…", action: openSettings)
                     }
                     .font(style.detailFont)
                     .frame(maxWidth: .infinity)
@@ -136,7 +136,7 @@ struct CPAAccountView: View {
     private var isQuick: Bool { account.kind == "quick" }
     private var showsResetAtZero: Bool {
         let kind = account.kind.lowercased()
-        return isQuick || kind == "opencode" || kind == "opencode-go"
+        return isQuick || kind == "opencode" || kind == "opencode-go" || kind == "deeprelay"
     }
     private var serviceName: String {
         switch account.kind.lowercased() {
@@ -147,6 +147,7 @@ struct CPAAccountView: View {
         case "gemini-web2api": return "Gemini Web"
         case "quick": return "Quick"
         case "opencode", "opencode-go": return "OpenCode"
+        case "deeprelay": return "DeepRelay"
         default: return account.kind
         }
     }
@@ -290,7 +291,7 @@ struct CPAAccountView: View {
     }
 
     private var usesStandardWindows: Bool {
-        ["codex", "antigravity", "gemini-web2api", "claude", "xai", "opencode-go"].contains(account.kind.lowercased())
+        ["codex", "antigravity", "gemini-web2api", "claude", "xai", "opencode-go", "deeprelay"].contains(account.kind.lowercased())
     }
 
     private func orderedBuckets(_ buckets: [CPAQuotaBucket]) -> [CPAQuotaBucket] {
