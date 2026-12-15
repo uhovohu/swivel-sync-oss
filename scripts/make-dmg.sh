@@ -14,7 +14,7 @@ APP="$1"; OUT="$2"; VOL="${3:-Swivel}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BG_1X="$REPO_ROOT/Resources/dmg/background.png"
 BG_2X="$REPO_ROOT/Resources/dmg/background@2x.png"
-ICNS_SRC="$REPO_ROOT/Resources/Swivel.icns"
+ICNS_SRC="$APP/Contents/Resources/AppIcon.icns"
 # Committed under a non-dot name: .gitignore blocks ".DS_Store" everywhere.
 DS_TEMPLATE="$REPO_ROOT/Resources/dmg/dmg-DS_Store"
 

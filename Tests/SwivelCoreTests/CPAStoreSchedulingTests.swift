@@ -132,6 +132,85 @@ private struct SchedulingFixture {
 @Suite("CPA store scheduling")
 @MainActor
 struct CPAStoreSchedulingTests {
+    @Test func rowCheckUsesSavedSecretAndOverridesCachedStatus() async throws {
+        let fixture = try SchedulingFixture()
+        let model = CPASettingsModel(store: fixture.store, section: .cpa, importRoot: fixture.recordsURL.deletingLastPathComponent())
+        let id = fixture.cpa.id
+        func row() -> SettingsListRow {
+            model.row(id: id, title: fixture.cpa.name, error: "cached", hasResult: true)
+        }
+        model.test(id: id) { secret in
+            #expect(secret == "test-secret")
+            return nil
+        }
+        #expect(!row().actionEnabled)
+        model.test(id: id) { _ in
+            Issue.record("A second click started another check")
+            return nil
+        }
+        try await fixture.waitFor { row().actionEnabled }
+        #expect(row().status == "已连接")
+        model.test(id: id) { _ in "failure" }
+        try await fixture.waitFor { row().actionEnabled }
+        #expect(row().status == "failure")
+        #expect(row().statusTooltip == "failure")
+    }
+
+    @Test func savingInvalidatesPendingRowCheck() async throws {
+        let fixture = try SchedulingFixture()
+        let model = CPASettingsModel(store: fixture.store, section: .cpa, importRoot: fixture.recordsURL.deletingLastPathComponent())
+        let id = fixture.cpa.id
+        var completed = false
+        model.test(id: id) { _ in
+            completed = true
+            return "obsolete"
+        }
+        try model.save(source: fixture.cpa, secret: "replacement")
+        try await fixture.waitFor { completed }
+        #expect(model.connectionChecks[id] == nil)
+    }
+
+    @Test func hiddenAPIRefreshesWhilePausedAPIStaysVisible() async throws {
+        let fixture = try SchedulingFixture(apiCount: 2)
+        let store = fixture.store
+        store.toggleAPIHidden(fixture.api.id)
+        store.toggleAPIUsage(fixture.otherAPI.id)
+        #expect(store.visibleAPIs.map(\.id) == [fixture.otherAPI.id])
+        #expect(store.refreshAllAPI())
+        try await fixture.waitFor { await fixture.client.hasAPI(fixture.api.id) }
+        #expect(!store.isQueryingAPI(id: fixture.otherAPI.id))
+        await fixture.client.finishAPI(fixture.api.id)
+        try await fixture.waitFor { !store.isRefreshingAPI }
+        #expect(store.oldestAPIQueryTime == nil)
+        fixture.records.flush()
+        let saved = QuotaRecordStore(url: fixture.recordsURL).file
+        #expect(saved.apiHidden == [fixture.api.id])
+        #expect(saved.apiUsageDisabled == [fixture.otherAPI.id])
+        #expect(saved.records[QuotaRecordStore.apiKey(fixture.api.id)]?.balance == 42)
+        try fixture.manager.setStateValue("apiSources", [])
+        store.reloadConfiguration()
+        #expect(fixture.records.file.apiHidden?.isEmpty == true)
+        #expect(fixture.records.file.apiUsageDisabled?.isEmpty == true)
+    }
+
+    @Test func fullQueueRefillsOnOutOfOrderCompletion() async throws {
+        let fixture = try SchedulingFixture()
+        let names = ["one", "two", "three", "four", "five", "six"]
+        let prefix = fixture.cpa.id + "/"
+        await fixture.client.configure(fixture.cpa.id, accounts: names)
+        #expect(fixture.store.refreshAll())
+        try await fixture.waitFor { await fixture.client.requestedQuotas().count == 4 }
+        #expect(fixture.records.record(QuotaRecordStore.cpaKey(fixture.cpa.id, "five"))?.attemptedAt == nil)
+        await fixture.client.finishQuota(prefix + "three", failure: .account)
+        try await fixture.waitFor { await fixture.client.hasQuota(prefix + "five") }
+        await fixture.client.finishQuota(prefix + "five")
+        try await fixture.waitFor { await fixture.client.hasQuota(prefix + "six") }
+        for name in ["six", "four", "two", "one"] { await fixture.client.finishQuota(prefix + name) }
+        try await fixture.waitFor { !fixture.store.isRefreshing }
+        #expect(await fixture.client.requestedQuotas().count == 6)
+        #expect(!fixture.store.refreshAll())
+    }
+
     @Test func quickJoinsCPASweepAndPersistsGroupCooldown() async throws {
         let f = try SchedulingFixture(cpaCount: 0)
         let quick = QuickSource(id: "quick-a", name: "Quick A", url: "https://quick.invalid/query")
@@ -148,6 +227,7 @@ struct CPAStoreSchedulingTests {
         await f.client.finishQuick(quick.id, accounts: accounts)
         try await f.waitFor { f.records.file.sweeps?["cpa"] != nil }
 
+        f.records.flush()
         let reloaded = QuotaRecordStore(url: f.recordsURL)
         let store = CPAStore(manager: f.manager, secrets: f.secrets, client: f.client, records: reloaded)
         #expect(store.quickResult(quick.id)?.accounts.map(\.id) == ["1", "2"])
@@ -172,6 +252,9 @@ struct CPAStoreSchedulingTests {
         }
         f.store.moveAccount(sourceID: quick.id, accountID: "a", delta: 1, kind: .quick)
         f.store.toggleUsage(sourceID: quick.id, accountID: "gone", kind: .quick)
+        f.store.toggleHidden(sourceID: quick.id, accountID: "gone", kind: .quick)
+        f.store.toggleHidden(sourceID: quick.id, accountID: "a", kind: .quick)
+        #expect(f.store.visibleResult(quick.id, kind: .quick)?.accounts.map(\.id) == ["b"])
         #expect(f.store.quickResult(quick.id)?.accounts.map(\.id) == ["b", "a", "gone"])
 
         #expect(f.store.refreshQuick(id: quick.id))
@@ -179,9 +262,11 @@ struct CPAStoreSchedulingTests {
         await f.client.finishQuick(quick.id, accounts: ["new", "a", "b"].map(account))
         try await f.waitFor { !f.store.isRefreshing }
 
+        f.records.flush()
         let reloaded = QuotaRecordStore(url: f.recordsURL)
         #expect(reloaded.file.quickLists?[quick.id]?.accountOrder == ["b", "a", "new"])
         #expect(reloaded.file.quickLists?[quick.id]?.usageDisabled == [])
+        #expect(reloaded.file.quickLists?[quick.id]?.hidden == ["a"])
         #expect(f.store.quickResult(quick.id)?.accounts.map(\.id) == ["b", "a", "new"])
     }
 
@@ -235,6 +320,7 @@ struct CPAStoreSchedulingTests {
         #expect(f.records.file.cpaLists[f.cpa.id]?.failedAt != nil)
         let retry = f.store.refreshAll()
         #expect(!retry)
+        f.records.flush()
         let reloaded = QuotaRecordStore(url: f.recordsURL)
         let relaunched = CPAStore(manager: f.manager, secrets: f.secrets, client: f.client, records: reloaded)
         let afterRelaunch = relaunched.refreshAll()
@@ -404,9 +490,6 @@ struct CPAStoreSchedulingTests {
     }
 
     @Test func settingsDropOrderingAndPersistenceCoverCPAQuickAndAPI() throws {
-        #expect(SettingsOrdering.moving(["a", "b", "c", "d"], draggedID: "a", targetID: "c") == ["b", "c", "a", "d"])
-        #expect(SettingsOrdering.moving(["a", "b", "c", "d"], draggedID: "d", targetID: "b") == ["a", "d", "b", "c"])
-        #expect(SettingsOrdering.moving(["a", "b"], draggedID: "a", targetID: "a") == ["a", "b"])
 
         let f = try SchedulingFixture(cpaCount: 2, apiCount: 2)
         let quickA = QuickSource(id: "quick-a", name: "Quick A", url: "https://a.quick.invalid")

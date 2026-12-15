@@ -48,17 +48,27 @@ struct KeyImportQueue {
             let state = try configuration()
             let cpas = state.cpaSources ?? []
             let previous = try pending(cpaIDs: cpas.map(\.id))
-            let queuedCPAs = previous.reversed().compactMap { request -> CPASource? in
-                if case let .cpa(source) = request.configuration { return source }
-                return nil
+            var queuedCPAs: [CPASource] = []
+            var queuedQuick: [QuickSource] = []
+            var queuedAPIs: [APISource] = []
+            for request in previous.reversed() {
+                switch request.configuration {
+                case .cpa(let source): queuedCPAs.append(source)
+                case .quick(let source): queuedQuick.append(source)
+                case .api(let source): queuedAPIs.append(source)
+                }
+            }
+            func checkedName(_ raw: String) throws -> String {
+                let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { throw KeyImport.UsageError("请填写名称。") }
+                return name
             }
             let key = secret.trimmingCharacters(in: .whitespacesAndNewlines)
             let configuration: KeyImportRequest.Configuration
             var preserveCPABilling: Bool?
             switch target {
             case let .cpa(rawName, address):
-                let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty else { throw KeyImport.UsageError("请填写名称。") }
+                let name = try checkedName(rawName)
                 let existing = (queuedCPAs + cpas).first { $0.name == name }
                 guard existing != nil || !key.isEmpty else { throw KeyImport.UsageError("请填写密钥。") }
                 guard let address = address ?? existing?.baseURL else {
@@ -68,26 +78,16 @@ struct KeyImportQueue {
                 guard CPAAddress.isValid(normalized) else { throw KeyImport.UsageError("地址须为有效的 https:// 地址。") }
                 configuration = .cpa(CPASource(id: existing?.id ?? UUID().uuidString, name: name, baseURL: normalized))
             case let .quick(rawName, rawURL):
-                let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = try checkedName(rawName)
                 let url = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty else { throw KeyImport.UsageError("请填写名称。") }
                 guard CPAAddress.url(url, allowsQuery: true) != nil else {
                     throw KeyImport.UsageError("查询地址须为有效的 https:// 地址。")
                 }
-                let queued = previous.reversed().compactMap { request -> QuickSource? in
-                    if case let .quick(source) = request.configuration { return source }
-                    return nil
-                }
-                let existing = (queued + (state.quickSources ?? [])).first { $0.name == name }
+                let existing = (queuedQuick + (state.quickSources ?? [])).first { $0.name == name }
                 guard existing != nil || !key.isEmpty else { throw KeyImport.UsageError("请填写密钥。") }
                 configuration = .quick(QuickSource(id: existing?.id ?? UUID().uuidString, name: name, url: url))
             case let .api(kind, rawName, day, amount, cpaUpstream, balance, expiresAt):
-                let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !name.isEmpty else { throw KeyImport.UsageError("请填写名称。") }
-                let queuedAPIs = previous.reversed().compactMap { request -> APISource? in
-                    if case let .api(source) = request.configuration { return source }
-                    return nil
-                }
+                let name = try checkedName(rawName)
                 let existing = (queuedAPIs + (state.apiSources ?? [])).first { $0.kind == kind && $0.name == name }
                 let refs = cpaUpstream.map { CPABillingRef.upstream($0, on: (cpas + queuedCPAs).map(\.id)) }
                 if kind.supportsCPABilling { preserveCPABilling = refs == nil }

@@ -6,7 +6,7 @@ struct CPAPageView: View {
         let name: String
         let result: CPAResult?
         var isListing = false
-        var isEnabled: (String) -> Bool = { _ in true }
+        let isEnabled: (String) -> Bool
         let isQuerying: (String) -> Bool
         let refresh: (String) -> Bool
         var move: ((String, Int) -> Void)? = nil
@@ -14,16 +14,13 @@ struct CPAPageView: View {
     }
 
     private let groups: [Group]
-    private let page: String
     let style: CPAStyle
-    let openSettings: () -> Void
 
-    init(store: CPAStore, style: CPAStyle, openSettings: @escaping () -> Void) {
-        page = "CPA"
+    init(store: CPAStore, style: CPAStyle) {
         self.style = style
-        self.openSettings = openSettings
-        let results = store.cpaResults
-        func group(id: String, name: String, result: CPAResult?, kind: CPAAccountSourceKind) -> Group {
+        func group(id: String, name: String, kind: CPAAccountSourceKind) -> Group? {
+            guard store.showsGroup(id, kind: kind) else { return nil }
+            let result = store.visibleResult(id, kind: kind)
             let isQuick = kind == .quick
             return Group(id: id, name: isQuick ? name : name.uppercased(), result: result,
                   isListing: isQuick ? store.isQueryingQuick(id) : store.isListing(id),
@@ -34,17 +31,15 @@ struct CPAPageView: View {
                   move: { store.moveAccount(sourceID: id, accountID: $0, delta: $1, kind: kind) },
                   toggle: { store.toggleUsage(sourceID: id, accountID: $0, kind: kind) })
         }
-        groups = store.sources.map { source in
-            group(id: source.id, name: source.name, result: results[source.id], kind: .cpa)
-        } + store.quickSources.map { source in
-            group(id: source.id, name: source.name, result: store.quickResult(source.id), kind: .quick)
+        groups = store.sources.compactMap { source in
+            group(id: source.id, name: source.name, kind: .cpa)
+        } + store.quickSources.compactMap { source in
+            group(id: source.id, name: source.name, kind: .quick)
         }
     }
 
-    init(localStore: LocalQuotaStore, style: CPAStyle, openSettings: @escaping () -> Void) {
-        page = "CLI"
+    init(localStore: LocalQuotaStore, style: CPAStyle) {
         self.style = style
-        self.openSettings = openSettings
         // One group per tool (AGY …), each listing that tool's accounts.
         let accounts = localStore.accounts
         var kinds: [String] = []
@@ -52,10 +47,11 @@ struct CPAPageView: View {
         groups = kinds.map { kind in
             let members = accounts.filter { $0.kind == kind }
             return Group(id: "local-\(kind)", name: LocalLogin.toolName(kind),
-                         result: CPAResult(accounts: members, fetchedAt: members.compactMap(\.fetchedAt).min()),
+                         result: CPAResult(accounts: members, fetchedAt: members.filter { localStore.isUsageEnabled($0.id) }.compactMap(\.fetchedAt).min()),
+                         isEnabled: localStore.isUsageEnabled,
                          isQuerying: localStore.isQuerying, refresh: localStore.refresh,
                          toggle: { id in
-                             do { try localStore.disable(id) }
+                             do { try localStore.update(id, visible: true, query: !localStore.isUsageEnabled(id)) }
                              catch { Dialogs.alert("保存 CLI 账号选择失败", style: .warning, detail: error.localizedDescription) }
                          })
         }
@@ -64,15 +60,6 @@ struct CPAPageView: View {
     var body: some View {
         QuotaPageScrollView(style: style) {
             VStack(alignment: .leading, spacing: 0) {
-                if groups.isEmpty {
-                    VStack(spacing: style.emptySpacing) {
-                        Text(page == "CLI" ? "还没有启用 CLI 登录" : "还没有配置 CPA").foregroundStyle(.secondary)
-                        Button("打开设置…", action: openSettings)
-                    }
-                    .font(style.detailFont)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, style.emptyPadding)
-                }
                 ForEach(groups) { group in
                     if group.id != groups.first?.id {
                         // 12 pt from the popover edges, like every other divider in the panel.
@@ -127,7 +114,7 @@ struct CPAAccountView: View {
     /// Starts a refresh from this row; true if a query really started.
     let refresh: () -> Bool
     let move: ((Int) -> Void)?
-    let toggleUsage: (() -> Void)?
+    let toggleUsage: () -> Void
     @State private var hovering = false
     @AppStorage("collapsedCPAAccounts") private var collapsedRaw = ""
 
@@ -156,12 +143,13 @@ struct CPAAccountView: View {
         VStack(alignment: .leading, spacing: style.titleGap) {
             HStack(spacing: style.titleSpacing) {
                 Text(serviceName).font(style.serviceFont).fixedSize()
-                Text([account.plan, account.email.isEmpty ? nil : account.email].compactMap { $0 }.joined(separator: " "))
+                Text([account.plan, account.displayName ?? (account.email.isEmpty ? nil : account.email)].compactMap { $0 }.joined(separator: " "))
                     .font(style.detailFont)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(account.displayName == nil ? "" : account.email)
                 // Takes no width at rest, so the email shows in full; on
                 // hover the controls take their room and the email shortens.
                 trailingAccessory
@@ -265,10 +253,8 @@ struct CPAAccountView: View {
                 Button("上移") { move(-1) }
                 Button("下移") { move(1) }
             }
-            if let toggleUsage {
-                Button(action: toggleUsage) {
-                    labelWithCheck("查询用量", checked: usageEnabled)
-                }
+            Button(action: toggleUsage) {
+                labelWithCheck("查询用量", checked: usageEnabled)
             }
         } label: {
             Image(systemName: "ellipsis")

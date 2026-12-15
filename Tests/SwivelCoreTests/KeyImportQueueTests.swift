@@ -289,6 +289,8 @@ struct KeyImportQueueTests {
         }
         let model = CPASettingsModel(store: store, section: .api, importRoot: root)
         #expect(model.secrets[source.id] == "old-key")
+        var draft = CPASettingsAPIDraft(source: source, secret: "editing")
+        draft.name = "unsaved"
         let queue = KeyImportQueue(root: root)
         _ = try queue.submit(.api(kind: .deepseek, name: "test", day: nil, amount: nil), secret: "new-key",
                              readSecret: { try secrets.secret(for: $0) },
@@ -296,6 +298,7 @@ struct KeyImportQueueTests {
         try KeyImport.applyPending(to: store, root: root)
         model.reload()
         #expect(model.secrets[source.id] == "new-key")
+        #expect(draft.name == "unsaved" && draft.secret == "editing")
         #expect(records.record(QuotaRecordStore.apiKey(source.id))?.error == nil)
         #expect(records.record(QuotaRecordStore.apiKey(source.id))?.balance == 42)
         #expect(records.record("claude/untouched")?.plan == "keep-plan")

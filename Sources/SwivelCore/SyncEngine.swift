@@ -14,6 +14,10 @@ enum SyncEngine {
     private static let fm = FileManager.default
 
     static let thirdPartyName = "Claude-3p"
+    static func displayName(_ name: String) -> String {
+        name == thirdPartyName ? "Gateway" : name
+    }
+
     static func backupRoot(for manager: ProfileManager) -> URL {
         manager.home.appendingPathComponent(".swivel/list-sync-backups")
     }
@@ -34,32 +38,36 @@ enum SyncEngine {
 
     /// Every Swivel account plus Claude-3p, with its card folder if found.
     static func discoverSides(manager: ProfileManager) -> [Side] {
+        discoverSides(manager: manager, state: manager.syncState())
+    }
+
+    static func discoverSides(manager: ProfileManager, state: ProfileManager.SyncState) -> [Side] {
         let support = manager.home.appendingPathComponent("Library/Application Support")
-        let active = manager.activeProfile()
-        let overrides = manager.syncDirOverrides()
         func override(_ name: String) -> URL? {
-            guard let p = overrides[name], fm.fileExists(atPath: p) else { return nil }
+            guard let p = state.overrides[name], fm.fileExists(atPath: p) else { return nil }
             return URL(fileURLWithPath: p)
         }
-        var sides: [Side] = manager.listProfiles().map { name in
+        var sides: [Side] = manager.listProfiles(order: state.order).map { name in
             if let o = override(name) { return Side(name: name, dir: o, note: "") }
-            let configDir = name == active ? manager.claudeDir : manager.snapshotClaudeDir(for: name)
+            let configDir = name == state.active ? manager.claudeDir : manager.snapshotDirForListedProfile(name)
             guard let cfgDir = configDir,
                   let uuid = accountUUID(configAt: cfgDir.appendingPathComponent("config.json")) else {
                 return Side(name: name, dir: nil, note: "快照里找不到账号 ID")
             }
             let accountDir = support.appendingPathComponent("Claude/claude-code-sessions/\(uuid)")
-            guard let dir = bestCardDir(in: accountDir) else {
+            guard let dir = bestCardDir(in: accountDir, countSingle: false)?.url else {
                 return Side(name: name, dir: nil, note: "没有侧边栏文件夹：登录这个号后打开一次 Code 页面")
             }
             return Side(name: name, dir: dir, note: "")
         }
         let thirdRoot = support.appendingPathComponent("Claude-3p/claude-code-sessions")
-        let thirdDirs = (try? fm.contentsOfDirectory(at: thirdRoot, includingPropertiesForKeys: nil)) ?? []
-        let third = override(thirdPartyName) ?? thirdDirs.compactMap { bestCardDir(in: $0) }
-            .max { cardCount($0) < cardCount($1) }
+        let third = override(thirdPartyName) ?? {
+            let dirs = (try? fm.contentsOfDirectory(at: thirdRoot, includingPropertiesForKeys: nil)) ?? []
+            return dirs.compactMap { bestCardDir(in: $0, countSingle: dirs.count > 1) }
+                .max { $0.count < $1.count }?.url
+        }()
         sides.append(Side(name: thirdPartyName, dir: third,
-                          note: third == nil ? "没找到 3p 的侧边栏：需要打开并使用过 3p 模式" : ""))
+                          note: third == nil ? "没找到 Gateway 的侧边栏：请先打开并使用 Gateway 模式" : ""))
         return sides
     }
 
@@ -72,13 +80,13 @@ enum SyncEngine {
 
     /// An account folder holds one subfolder per organization; the one with
     /// the most cards is the account's real sidebar.
-    private static func bestCardDir(in accountDir: URL) -> URL? {
+    private static func bestCardDir(in accountDir: URL, countSingle: Bool) -> (url: URL, count: Int)? {
         let subs = ((try? fm.contentsOfDirectory(at: accountDir, includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
             .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-        return subs.max { a, b in
-            let ca = cardCount(a), cb = cardCount(b)
-            if ca != cb { return ca < cb }
-            return mtime(a) < mtime(b)
+        if !countSingle, subs.count == 1 { return (subs[0], 0) }
+        return subs.lazy.map { (url: $0, count: cardCount($0)) }.max { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count < rhs.count }
+            return mtime(lhs.url) < mtime(rhs.url)
         }
     }
 
@@ -171,11 +179,11 @@ enum SyncEngine {
     // MARK: - Run
 
     /// Blocking; call off the main thread. `dryRun` reports the plan only.
-    static func run(manager: ProfileManager, dryRun: Bool = false) -> Result {
-        let all = discoverSides(manager: manager)
-        let disabled = manager.syncDisabledSides()
-        let sides = all.filter { $0.dir != nil && !disabled.contains($0.name) }
-        let missing = all.filter { $0.dir == nil && !disabled.contains($0.name) && $0.name != thirdPartyName }
+    static func run(manager: ProfileManager, dryRun: Bool = false, state snapshot: ProfileManager.SyncState? = nil) -> Result {
+        let state = snapshot ?? manager.syncState()
+        let all = discoverSides(manager: manager, state: state)
+        let sides = all.filter { $0.dir != nil && !state.disabled.contains($0.name) }
+        let missing = all.filter { $0.dir == nil && !state.disabled.contains($0.name) && $0.name != thirdPartyName }
 
         if !missing.isEmpty {
             let lines = missing.map { "\($0.name)：\($0.note)" }.joined(separator: "\n")
@@ -193,13 +201,12 @@ enum SyncEngine {
         let c = dirs.mapValues { cards($0) }
         let m = dirs.mapValues { markers($0) }
         let ids = Set(c.values.flatMap(\.keys))
-        let syncDeletes = manager.syncDeletes
 
-        let plan = ids.sorted().flatMap { planOne($0, order: order, c: c, m: m, syncDeletes: syncDeletes) }
-        var lines = plan.map { "\($0.kind.rawValue) \($0.from) -> \($0.to)：\($0.title)" }
-        let folders = folderOrderPlan(manager: manager, sides: order)
+        let plan = ids.sorted().flatMap { planOne($0, order: order, c: c, m: m, syncDeletes: state.deletes) }
+        var lines = plan.map { "\($0.kind.rawValue) \(displayName($0.from)) -> \(displayName($0.to))：\($0.title)" }
+        let folders = folderOrderPlan(manager: manager, sides: order, state: state)
         if let folders {
-            lines += folders.targets.map { "文件夹顺序 \(folders.source) -> \($0)" }
+            lines += folders.targets.map { "文件夹顺序 \(displayName(folders.source)) -> \(displayName($0))" }
         }
         let total = plan.count + (folders?.targets.count ?? 0)
 
@@ -251,7 +258,7 @@ enum SyncEngine {
         }
         // Pruning old backups only starts once the user confirms it (state
         // "backupKeep"), since the first prune would remove many old folders.
-        if let keep = manager.syncBackupKeep() {
+        if let keep = state.keep {
             for backup in listBackups(manager: manager).dropFirst(max(keep, 1)) {
                 try? fm.removeItem(at: backup)
             }
@@ -269,7 +276,7 @@ enum SyncEngine {
     /// accounts share Claude's copy, Claude-3p has its own. The active
     /// account's order is copied to every other syncing side, so a folder
     /// moved on one account stays moved on all.
-    private static func folderOrderPlan(manager: ProfileManager, sides: [String]) -> FolderOrderPlan? {
+    private static func folderOrderPlan(manager: ProfileManager, sides: [String], state: ProfileManager.SyncState) -> FolderOrderPlan? {
         let key = "code-projects-order."
         let file = "claude_desktop_config.json"
         let thirdDir = manager.home.appendingPathComponent("Library/Application Support/\(thirdPartyName)")
@@ -277,9 +284,9 @@ enum SyncEngine {
         // In gateway mode the folder order lives with Claude-3p, not the
         // official account parked in activeProfile — but only sync it when
         // Claude-3p is actually among the syncing sides.
-        let gatewayMode = manager.activeGateway() != nil
+        let gatewayMode = state.gatewayActive
         let sourceDir = gatewayMode ? thirdDir : manager.claudeDir
-        guard let source = gatewayMode ? thirdPartyName : manager.activeProfile(), sides.contains(source),
+        guard let source = gatewayMode ? thirdPartyName : state.active, sides.contains(source),
               let sourceUUID = accountUUID(configAt: sourceDir.appendingPathComponent("config.json")),
               let order = epitaxyPrefs(sourceDir.appendingPathComponent(file))?[key + sourceUUID] as? [Any]
         else { return nil }
@@ -287,7 +294,7 @@ enum SyncEngine {
         var targets: [String] = []
         var edited: [URL: [String: Any]] = [:]
         for name in sides where name != source {
-            let configDir = name == thirdPartyName ? thirdDir : manager.snapshotClaudeDir(for: name)
+            let configDir = name == thirdPartyName ? thirdDir : manager.snapshotDirForListedProfile(name)
             let liveDir = name == thirdPartyName ? thirdDir : manager.claudeDir
             guard let configDir, let uuid = accountUUID(configAt: configDir.appendingPathComponent("config.json")),
                   uuid != sourceUUID else { continue }
@@ -339,9 +346,9 @@ enum SyncEngine {
     /// live folders first, in the same format as `run`, so the restore itself
     /// can be undone.
     static func restore(manager: ProfileManager, from backup: URL) -> Result {
-        let all = discoverSides(manager: manager)
-        let disabled = manager.syncDisabledSides()
-        let sides = all.filter { $0.dir != nil && !disabled.contains($0.name) }
+        let state = manager.syncState()
+        let all = discoverSides(manager: manager, state: state)
+        let sides = all.filter { $0.dir != nil && !state.disabled.contains($0.name) }
         if sides.isEmpty {
             return Result(ok: true, changed: 0, output: "没有参与同步的账号，不用恢复")
         }

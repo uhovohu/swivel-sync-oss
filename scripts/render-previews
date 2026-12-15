@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+# Match build-app.sh so previews render with the current macOS SDK look.
+BUILD_FLAGS=(-c debug --build-system native)
+swift build "${BUILD_FLAGS[@]}" --product Swivel 2>&1 | { grep -v "'--build-system native' has been deprecated" || true; } >&2
+bin="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path 2>/dev/null)"
+exec "$bin/Swivel" --render-previews "$PWD/.private-work/previews" "$@"

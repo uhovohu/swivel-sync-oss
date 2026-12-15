@@ -11,14 +11,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var viewModel = SwivelViewModel(manager: manager, statusChecker: statusChecker)
     private var statusItemController: StatusItemController?
     @MainActor private lazy var localStore = LocalQuotaStore(manager: manager)
-    @MainActor private lazy var cpaStore = CPAStore(manager: manager)
+    private let secretStore = SecretStore()
+    @MainActor private lazy var cpaStore = CPAStore(manager: manager, secrets: secretStore)
     @MainActor private lazy var gatewayModel = GatewaySettingsModel(
-        manager: manager, secretStore: SecretStore(), onChange: { [weak self] in self?.refreshUI() })
-    @MainActor private lazy var settingsWindow = SettingsWindowController(
-        manager: manager, localStore: localStore, cpaStore: cpaStore, gatewayModel: gatewayModel,
-        onSyncNow: { [weak self] in self?.handleSyncNow() },
-        onRestore: { [weak self] in self?.handleRestoreBackup() },
-        onIconChange: { [weak self] in self?.refreshUI() })
+        manager: manager, secretStore: secretStore, onChange: { [weak self] in self?.refreshUI() })
+    @MainActor private lazy var settingsHost = ManagedWindow()
+    @MainActor private var existingSettings: SettingsWindowController?
+    @MainActor private var settingsWindow: SettingsWindowController {
+        if let existingSettings { return existingSettings }
+        let controller = SettingsWindowController(
+            managed: settingsHost,
+            manager: manager, viewModel: viewModel, localStore: localStore, cpaStore: cpaStore, gatewayModel: gatewayModel,
+            onSyncNow: { [weak self] in self?.handleSyncNow() },
+            onRestore: { [weak self] in self?.handleRestoreBackup() },
+            onIconChange: { [weak self] in self?.refreshUI() },
+            onClose: { [weak self] in self?.existingSettings = nil })
+        existingSettings = controller
+        return controller
+    }
 
     // Tracks whether the user is mid-conversation in Claude, so a switch
     // can warn before discarding a draft.
@@ -43,6 +53,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = main
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        localStore.flushDetails()
+        QuotaRecordStore.shared.flush()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         SwivelDirMigration.start()
         CommandLinks.install()
@@ -56,8 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let actions = makeUIActions()
         let controller = StatusItemController(
             statusItem: statusItem,
-            rootView: PopoverRootView(model: viewModel, cpaStore: cpaStore, localStore: localStore, actions: actions),
-            fallbackMenu: makeFallbackMenu()
+            rootView: PopoverRootView(model: viewModel, cpaStore: cpaStore, localStore: localStore, actions: actions)
         )
         controller.onWillShow = { [weak self] in
             self?.statusChecker.checkNow()
@@ -85,7 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             let displayed = self.viewModel.serviceStatus
             guard displayed?.level != snapshot.level || displayed?.description != snapshot.description else { return }
-            self.refreshUI()
+            self.viewModel.updateServiceStatus(snapshot)
             self.updateStatusPulse(for: snapshot.level)
         }
         statusChecker.start()
@@ -101,7 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyPendingKeyImports() {
         do { try KeyImport.applyPending(to: cpaStore) }
         catch { NSLog("Swivel key import: %@", error.localizedDescription) }
-        settingsWindow.reloadIfOpen()
+        existingSettings?.reloadIfOpen()
     }
 
     /// Run preflight confirmations on the main thread. SwitchCoordinator
@@ -137,21 +151,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onProgress: updateProgress,
             onSuccess: { [weak self] in
                 guard let self else { return }
-                self.viewModel.accountSwitchFinished()
-                self.refreshUI()
+                let state = self.viewModel.accountSwitchFinished()
+                self.refreshStatusItem(state)
                 Dialogs.notify(title: "已切换到 \(name)", body: "Claude 正在重新打开。")
                 if let r = self.manager.lastSyncResult {
                     if !r.ok {
                         Dialogs.alert("同步失败，已照常切换", style: .warning, detail: r.output)
-                    } else if r.changed > 0 && self.manager.syncNotify {
+                    } else if r.changed > 0 && state.syncNotify {
                         Dialogs.notify(title: "已同步 \(r.changed) 处", body: "侧边栏列表已更新。")
                     }
                 }
             },
             onFailure: { [weak self] error in
                 guard let self else { return }
-                self.viewModel.accountSwitchFinished()
-                self.refreshStatusItem()
+                self.refreshStatusItem(self.viewModel.accountSwitchFinished())
                 Dialogs.alert("切换失败", style: .critical, detail: error.localizedDescription)
             }
         )
@@ -164,10 +177,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setSwitchingUI(target: String) {
         guard let button = statusItem.button else { return }
         let base = currentStatusIcon()
-        let dimmed = NSImage(size: base.size)
-        dimmed.lockFocus()
-        base.draw(at: .zero, from: .zero, operation: .sourceOver, fraction: 0.4)
-        dimmed.unlockFocus()
+        let dimmed = NSImage(size: base.size, flipped: false) { _ in
+            base.draw(at: .zero, from: .zero, operation: .sourceOver, fraction: 0.4)
+            return true
+        }
         dimmed.isTemplate = base.isTemplate
         button.image = dimmed
         button.toolTip = "正在切换到 \(target)…"
@@ -201,28 +214,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         layer.add(anim, forKey: key)
     }
 
-    private static func idleToolTip(for manager: ProfileManager) -> String {
-        if let target = manager.incompleteSwitchTarget() {
-            return "Swivel Sync — 切换到 \(target) 未完成"
-        } else if let id = manager.activeGateway(), let gateway = manager.gateways().first(where: { $0.id == id }) {
-            return "Swivel Sync — 当前：\(gateway.name)"
-        } else if let name = manager.activeProfile() {
-            return "Swivel Sync — 当前：\(name)"
-        } else {
-            return "Swivel Sync — 未选账号"
-        }
-    }
-
     static func applyIdleStatusBarState(
         to button: NSButton,
-        manager: ProfileManager,
+        state: @autoclosure () -> ProfileManager.MenuState,
         coordinator: SwitchCoordinator,
         icon: @autoclosure () -> NSImage
     ) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !coordinator.isBusy else { return }
         let resolvedIcon = icon()
-        let tooltip = idleToolTip(for: manager)
+        let tooltip = state().toolTip
         MainActor.assumeIsolated {
             button.title = ""
             button.toolTip = tooltip
@@ -230,11 +231,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func refreshStatusItem() {
+    private func refreshStatusItem(_ state: ProfileManager.MenuState) {
         if let button = statusItem.button {
             Self.applyIdleStatusBarState(
                 to: button,
-                manager: manager,
+                state: state,
                 coordinator: switcher,
                 icon: currentStatusIcon()
             )
@@ -242,8 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshUI() {
-        refreshStatusItem()
-        viewModel.refresh()
+        refreshStatusItem(viewModel.refresh())
     }
 
     // MARK: - UI intents
@@ -255,6 +255,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.statusItemController?.closePopover()
                 body(self)
+            }
+        }
+        let mainActorAction = { [weak self] (body: @escaping @MainActor (AppDelegate) -> Void) -> Void in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                body(self)
+            }
+        }
+        func openSettings(_ page: SettingsPage? = nil, addGateway: Bool = false) -> () -> Void {
+            {
+                mainActorAction { app in
+                    app.statusItemController?.closePopover()
+                    app.settingsWindow.show(page: page, addGateway: addGateway)
+                }
             }
         }
         actions.switchTo = { [weak self] name in
@@ -280,90 +294,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         actions.toggleUsage = { [weak self] name in
-            guard let self else { return }
-            do {
-                try self.manager.toggleUsage(for: name)
-                self.refreshUI()
-            } catch {
-                Dialogs.alert("保存设置失败", style: .warning, detail: error.localizedDescription)
-            }
+            self?.viewModel.togglePreference(name, visibility: false)
         }
         actions.syncNow = closing { $0.handleSyncNow() }
         actions.syncPreview = closing { $0.handleSyncPreview() }
-        actions.syncSettings = closing { $0.openSyncSettings() }
-        actions.localSettings = { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.statusItemController?.closePopover()
-                self.settingsWindow.show(page: .cli)
+        actions.syncSettings = openSettings(.claude)
+        actions.addGateway = openSettings(.claude, addGateway: true)
+        actions.settings = openSettings()
+        actions.switchToGateway = { id in
+            mainActorAction { app in
+                app.statusItemController?.closePopover()
+                app.switchToGateway(id)
             }
         }
-        actions.cpaSettings = { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.statusItemController?.closePopover()
-                self.settingsWindow.show(page: .cpa)
-            }
-        }
-        actions.apiSettings = { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.statusItemController?.closePopover()
-                self.settingsWindow.show(page: .api)
-            }
-        }
-        actions.switchToGateway = { [weak self] id in
-            Task { @MainActor in
-                self?.statusItemController?.closePopover()
-                self?.switchToGateway(id)
-            }
-        }
-        actions.addGateway = { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.statusItemController?.closePopover()
-                self.settingsWindow.show(page: .claude, addGateway: true)
-            }
-        }
-        actions.renameGateway = { [weak self] id in
-            Task { @MainActor in
-                guard let self, let gateway = self.manager.gateways().first(where: { $0.id == id }) else { return }
-                self.statusItemController?.closePopover()
+        actions.renameGateway = { id in
+            mainActorAction { app in
+                guard let gateway = app.manager.gateways().first(where: { $0.id == id }) else { return }
+                app.statusItemController?.closePopover()
                 guard let name = Dialogs.prompt(title: "重命名 \(gateway.name)", message: "输入这个 Gateway 的新名字。",
                                                 actionTitle: "重命名", initialValue: gateway.name)?
                     .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return }
-                self.gatewayChange("重命名失败") { try self.gatewayModel.update { list in
+                app.gatewayChange("重命名失败") { try app.gatewayModel.update { list in
                     if let i = list.firstIndex(where: { $0.id == id }) { list[i].name = name }
                 } }
             }
         }
-        actions.moveGateway = { [weak self] id, offset in
-            Task { @MainActor in
-                guard let self else { return }
-                self.gatewayChange("调整顺序失败") { try self.gatewayModel.move(id, by: offset) }
+        actions.moveGateway = { id, offset in
+            mainActorAction { app in
+                app.gatewayChange("调整顺序失败") { try app.gatewayModel.move(id, by: offset) }
             }
         }
-        actions.setGatewayColor = { [weak self] id, hex in
-            Task { @MainActor in
-                guard let self else { return }
-                self.gatewayChange("保存颜色失败") { try self.gatewayModel.update { list in
+        actions.setGatewayColor = { id, hex in
+            mainActorAction { app in
+                app.gatewayChange("保存颜色失败") { try app.gatewayModel.update { list in
                     if let i = list.firstIndex(where: { $0.id == id }) { list[i].colorHex = hex }
                 } }
             }
         }
-        actions.deleteGateway = { [weak self] id in
-            Task { @MainActor in
-                guard let self, let gateway = self.manager.gateways().first(where: { $0.id == id }) else { return }
-                self.statusItemController?.closePopover()
-                guard Dialogs.confirm(title: "删除 Gateway「\(gateway.name)」？", message: "会移除它的配置和密钥。",
+        actions.deleteGateway = { id in
+            mainActorAction { app in
+                guard let gateway = app.manager.gateways().first(where: { $0.id == id }) else { return }
+                app.statusItemController?.closePopover()
+                guard Dialogs.confirm(title: "删除 Gateway？", message: "「\(gateway.name)」的配置和密钥将被移除。",
                                       confirmTitle: "删除") else { return }
-                self.gatewayChange("删除失败") { try self.gatewayModel.remove(id) }
+                app.gatewayChange("删除失败") { try app.gatewayModel.remove(id) }
             }
-        }
-        actions.openSyncBackups = closing { app in
-            let root = SyncEngine.backupRoot(for: app.manager)
-            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            NSWorkspace.shared.open(root)
         }
         actions.delete = { [weak self] name in
             self?.statusItemController?.closePopover()
@@ -372,13 +347,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         actions.setColor = { [weak self] profile, hex in
             // No modal involved — keep the popover open so the user
             // sees the swatch change in place.
-            self?.setProfileColor(profile: profile, hex: hex)
-        }
-        actions.settings = { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                self.statusItemController?.closePopover()
-                self.settingsWindow.show()
+            guard let self else { return }
+            do {
+                try self.manager.setProfileColorHex(hex, for: profile)
+                self.refreshUI()
+            } catch {
+                Dialogs.alert("保存颜色失败", style: .warning, detail: error.localizedDescription)
             }
         }
         actions.openStatusPage = { [weak self] in self?.handleOpenStatusPage() }
@@ -386,18 +360,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         actions.help = { [weak self] in self?.handleOpenHelp() }
         actions.quit = { NSApp.terminate(nil) }
         return actions
-    }
-
-    /// Minimal right-click menu — discoverability for menu-bar users
-    /// and a guaranteed Quit path independent of SwiftUI.
-    private func makeFallbackMenu() -> NSMenu {
-        let menu = NSMenu()
-        let about = NSMenuItem(title: "关于", action: #selector(handleAbout), keyEquivalent: "")
-        about.target = self
-        menu.addItem(about)
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        return menu
     }
 
     // MARK: - Actions
@@ -423,6 +385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func handleAddAccount() {
+        guard !switcher.isBusy else { NSSound.beep(); return }
         guard let name = Dialogs.prompt(
             title: "添加账号",
             message: "给这个账号起个名字（比如「个人」或「工作」）：",
@@ -436,20 +399,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Dialogs.alert("添加账号失败", style: .critical, detail: error.localizedDescription)
             return
         }
-        if let existing = manager.existingProfileName(matching: trimmed) {
-            if !Dialogs.confirm(
-                title: "覆盖 \(existing)？",
-                message: "已经有名为「\(existing)」的账号，覆盖会替换它保存的登录。",
+        switcher.performSnapshot(savingAs: trimmed, preflight: {
+            guard self.manager.hasProfile(trimmed) else { return true }
+            return Dialogs.confirm(
+                title: "覆盖 \(trimmed)？",
+                message: "已经有名为「\(trimmed)」的账号，覆盖会替换它保存的登录。",
                 confirmTitle: "覆盖"
-            ) { return }
-        }
-        do {
-            let savedName = try manager.saveCurrent(as: trimmed)
+            )
+        }) { [self] result in
+            let savedName: String
+            do { savedName = try result.get() } catch {
+                Dialogs.alert("添加账号失败", style: .critical, detail: error.localizedDescription)
+                return
+            }
             // Auto-assign the next unused preset color so new accounts show
             // up with a distinct identity immediately, without forcing the
             // user to navigate a submenu.
-            if manager.profileColorHex(for: savedName) == nil {
-                let used = manager.assignedColorHexes()
+            let colors = manager.profileColors()
+            if colors[savedName] == nil {
+                let used = Set(colors.values.map { $0.uppercased() })
                 let pick = MenuStyle.colorPresets.first { !used.contains($0.hex.uppercased()) }
                     ?? MenuStyle.colorPresets.first
                 if let hex = pick?.hex {
@@ -458,8 +426,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             refreshUI()
             Dialogs.notify(title: "已添加 \(savedName)", body: "当前 Claude 登录已保存。")
-        } catch {
-            Dialogs.alert("添加账号失败", style: .critical, detail: error.localizedDescription)
         }
     }
 
@@ -470,12 +436,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   detail: "先切换到一个账号，再用 Claude 当前的登录更新它。")
             return
         }
-        do {
-            try manager.updateCurrent()
-            refreshUI()
-            Dialogs.notify(title: "已更新 \(active ?? "")", body: "快照已重新保存。")
-        } catch {
-            Dialogs.alert("更新失败", style: .critical, detail: error.localizedDescription)
+        switcher.performSnapshot { [self] result in
+            switch result {
+            case .success(let name):
+                refreshUI()
+                Dialogs.notify(title: "已更新 \(name)", body: "快照已重新保存。")
+            case .failure(let error):
+                Dialogs.alert("更新失败", style: .critical, detail: error.localizedDescription)
+            }
         }
     }
 
@@ -505,8 +473,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ? "这个账号的 \(backupCount) 份备份也会一起删除。"
             : ""
         if !Dialogs.confirm(
-            title: "删除 \(name)？",
-            message: "会删除保存的登录，不能撤销。\(backupClause)",
+            title: "删除 Claude 账号？",
+            message: "「\(name)」保存的登录将被删除，不能撤销。\(backupClause)",
             confirmTitle: "删除"
         ) { return }
         do {
@@ -518,20 +486,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func setProfileColor(profile: String, hex: String?) {
-        do {
-            try manager.setProfileColorHex(hex, for: profile)
-            refreshUI()
-        } catch {
-            Dialogs.alert("保存颜色失败", style: .warning, detail: error.localizedDescription)
-        }
-    }
-
-    @objc func handleAbout() {
+    private func handleAbout() {
         let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "dev"
         let build = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "?"
 
-        let a = NSAlert()
+        let a = NSAlert.withoutIcon()
         a.messageText = "Swivel Sync \(version) (build \(build))"
         a.informativeText = """
         用于管理 Claude 桌面版多账号与多平台用量的 macOS 菜单栏工具。
@@ -578,10 +537,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Swivel Sync: sync actions
 
-    func openSyncSettings() {
-        Task { @MainActor in settingsWindow.show(page: .claude) }
-    }
-
     func handleSyncNow() {
         switcher.performSync(
             preflight: {
@@ -596,7 +551,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onStart: { [weak self] in
                 self?.statusItemController?.closePopover()
-                Task { @MainActor in self?.settingsWindow.close() }
+                Task { @MainActor in self?.existingSettings?.close() }
                 self?.setSwitchingUI(target: "同步")
             },
             onProgress: updateProgress,
@@ -610,7 +565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func finishSync(_ outcome: Result<SyncEngine.Result, Error>, failureTitle: String,
                             onSuccess: (SyncEngine.Result) -> Void) {
-        refreshStatusItem()
+        refreshStatusItem(manager.menuState())
         switch outcome {
         case .success(let r) where r.ok:
             onSuccess(r)
@@ -628,8 +583,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let width: CGFloat = 240
-        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: width, height: 24))
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
         let parse = DateFormatter(); parse.dateFormat = "yyyyMMdd_HHmmss"
         let show = DateFormatter(); show.dateFormat = "yyyy-MM-dd HH:mm:ss"
         popup.addItems(withTitles: backups.map { url in
@@ -638,31 +592,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return parse.date(from: stamp).map { show.string(from: $0) } ?? name
         })
 
-        let a = NSAlert()
-        a.messageText = "恢复备份"
-        // NSAlert centres its informative text, so the explanation sits in
-        // the accessory view, left-aligned above the backup picker.
-        let label = NSTextField(wrappingLabelWithString: "对话列表将恢复到所选时间：\n· 此时间点后删除的对话会恢复\n· 此时间点后新建的对话不受影响")
-        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        label.alignment = .left
-        label.preferredMaxLayoutWidth = width
-        let labelHeight = ceil(label.fittingSize.height)
-        let gap: CGFloat = 10
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: labelHeight + gap + 24))
-        label.frame = NSRect(x: 0, y: 24 + gap, width: width, height: labelHeight)
-        box.addSubview(label)
-        box.addSubview(popup)
-        a.accessoryView = box
-        a.addButton(withTitle: "恢复")
-        a.addButton(withTitle: "取消")
+        let a = Dialogs.restore(popup)
         NSApp.activate(ignoringOtherApps: true)
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        Task { @MainActor in settingsWindow.close() }
+        Task { @MainActor in existingSettings?.close() }
 
         let backup = backups[popup.indexOfSelectedItem]
         switcher.performRestore(
             from: backup,
-            preflight: { true },
             onBusy: {
                 Dialogs.alert("恢复失败", style: .warning, detail: ProfileError.busy.localizedDescription)
             },
@@ -684,7 +621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             let r = SyncEngine.run(manager: self.manager, dryRun: true)
             DispatchQueue.main.async {
-                let a = NSAlert()
+                let a = NSAlert.withoutIcon()
                 a.messageText = r.ok ? "预览同步" : "预览失败"
                 a.informativeText = r.changed > 0 ? "这次同步会改 \(r.changed) 处，下面是明细（没有改动文件）。" : ""
                 let scroll = NSTextView.scrollableTextView()
@@ -702,6 +639,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private static let helpURL = URL(string: "https://github.com/uhovohu/swivel-sync-oss")!
+    static let helpURL = URL(string: "https://github.com/uhovohu/swivel-sync-oss")!
 
 }

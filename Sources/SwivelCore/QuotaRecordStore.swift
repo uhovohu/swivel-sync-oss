@@ -67,6 +67,14 @@ struct CPAAccountList: Codable, Equatable {
     /// Optional for compatibility with records written before these existed.
     var accountOrder: [String]?
     var usageDisabled: [String]?
+    var hidden: [String]?
+
+    mutating func toggleHidden(_ id: String) {
+        guard accounts?.contains(where: { $0.id == id }) == true else { return }
+        var ids = Set(hidden ?? [])
+        if !ids.insert(id).inserted { ids.remove(id) }
+        hidden = ids.sorted()
+    }
 
     var orderedAccounts: [Entry] {
         let entries = accounts ?? []
@@ -89,9 +97,9 @@ struct CPAAccountList: Codable, Equatable {
         var updated = self
         updated.acceptAccounts(accounts)
         var order = updated.accountOrder ?? []
-        guard let from = order.firstIndex(of: id), delta == -1 || delta == 1,
-              order.indices.contains(from + delta) else { return }
-        order.swapAt(from, from + delta)
+        let excluded = Set(hidden ?? [])
+        SettingsOrdering.moveVisible(id, by: delta, in: &order) { !excluded.contains($0) }
+        guard order != updated.accountOrder else { return }
         updated.accountOrder = order
         self = updated
     }
@@ -112,6 +120,7 @@ struct CPAAccountList: Codable, Equatable {
         accountOrder = ((accountOrder ?? accounts?.map(\.id) ?? []) + orderedIDs)
             .filter { ids.contains($0) && seen.insert($0).inserted }
         usageDisabled = usageDisabled?.filter { ids.contains($0) }
+        hidden = hidden?.filter { ids.contains($0) }
         accounts = entries
     }
 }
@@ -125,6 +134,8 @@ struct QuotaRecordFile: Codable, Equatable {
     var sweeps: [String: String]?
     /// Local API service order; nil preserves the configuration's legacy order.
     var apiServiceOrder: [String]?
+    var apiHidden: Set<String>?
+    var apiUsageDisabled: Set<String>?
 
     subscript(kind: CPAAccountSourceKind, id: String) -> CPAAccountList? {
         get {
@@ -170,15 +181,18 @@ struct QuotaRecordFile: Codable, Equatable {
     }
 
     mutating func reconcileAPIServiceOrder(in sources: [APISource]) {
+        let ids = Set(sources.map(\.id))
+        apiHidden?.formIntersection(ids)
+        apiUsageDisabled?.formIntersection(ids)
         guard apiServiceOrder != nil else { return }
         apiServiceOrder = orderedAPIServiceKinds(in: sources).map(\.rawValue)
     }
 
     mutating func moveAPIService(_ kind: APIKind, delta: Int, in sources: [APISource]) {
         var order = orderedAPIServiceKinds(in: sources)
-        guard delta == -1 || delta == 1, let from = order.firstIndex(of: kind),
-              order.indices.contains(from + delta) else { return }
-        order.swapAt(from, from + delta)
+        let visible = Set(sources.filter { apiHidden?.contains($0.id) != true }.map(\.kind))
+        SettingsOrdering.moveVisible(kind, by: delta, in: &order) { visible.contains($0) }
+        guard order != orderedAPIServiceKinds(in: sources) else { return }
         apiServiceOrder = order.map(\.rawValue)
     }
 
@@ -214,7 +228,7 @@ struct QuotaSweepTracker {
 }
 
 /// Shared on-disk quota records. Mutations run on the main thread.
-final class QuotaRecordStore: ObservableObject {
+final class QuotaRecordStore {
     static let shared = QuotaRecordStore()
 
     /// An account queried less than this long ago is not queried again.
@@ -227,12 +241,22 @@ final class QuotaRecordStore: ObservableObject {
     static func localKey(_ id: String) -> String { "local/" + id }
     static func apiKey(_ sourceID: String) -> String { "api/" + sourceID }
 
-    @Published private(set) var file = QuotaRecordFile()
-    private let url: URL
+    enum Audience: Hashable {
+        case local, remote, claude
+
+        init(_ key: String) {
+            self = key.hasPrefix("local/") ? .local : key.hasPrefix("claude/") ? .claude : .remote
+        }
+    }
+
+    let changes = PassthroughSubject<Set<Audience>, Never>()
+    private(set) var file = QuotaRecordFile()
+    private let writer: Writer
 
     init(url: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Swivel/quota-records.json")) {
-        self.url = url
+            .appendingPathComponent("Library/Application Support/Swivel/quota-records.json"),
+         write: @escaping (QuotaRecordFile, URL) -> Void = QuotaRecordStore.save) {
+        writer = Writer { write($0, url) }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let data = try? Data(contentsOf: url),
@@ -264,44 +288,61 @@ final class QuotaRecordStore: ObservableObject {
     /// Start the three-minute clock for accounts about to be queried.
     func markAttempt(_ keys: [String]) {
         let date = Date()
-        mutate { file in
+        mutate(Set(keys.map(Audience.init))) { file in
             for key in keys { file.records[key, default: QuotaRecord()].attemptedAt = date }
         }
     }
 
     func update(_ key: String, _ change: (inout QuotaRecord) -> Void) {
-        mutate { change(&$0.records[key, default: QuotaRecord()]) }
+        mutate([Audience(key)]) { change(&$0.records[key, default: QuotaRecord()]) }
     }
 
     func remove(_ key: String) {
-        mutate { $0.records[key] = nil }
+        mutate([Audience(key)]) { $0.records[key] = nil }
     }
 
-    /// All changes go through here: one publish and one save per change.
-    func mutate(_ change: (inout QuotaRecordFile) -> Void) {
+    func mutate(_ audience: Set<Audience> = [.remote], _ change: (inout QuotaRecordFile) -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
         var updated = file
         change(&updated)
         guard updated != file else { return }
+        changes.send(audience)
         file = updated
-        save()
+        writer.submit(updated)
+    }
+
+    func flush() { writer.queue.sync {} }
+
+    private final class Writer {
+        let queue = DispatchQueue(label: "Swivel.quotaWriter", qos: .utility)
+        private let lock = NSLock()
+        private var pending: QuotaRecordFile?
+        private let write: (QuotaRecordFile) -> Void
+
+        init(write: @escaping (QuotaRecordFile) -> Void) { self.write = write }
+
+        func submit(_ file: QuotaRecordFile) {
+            lock.withLock {
+                let scheduled = pending != nil
+                pending = file
+                guard !scheduled else { return }
+                queue.async { [self] in
+                    let snapshot = lock.withLock {
+                        defer { pending = nil }
+                        return pending!
+                    }
+                    write(snapshot)
+                }
+            }
+        }
     }
 
     /// Owner-only file, replaced atomically. Best-effort.
-    private func save() {
+    static func save(_ file: QuotaRecordFile, to url: URL) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(file) else { return }
-        let fm = FileManager.default
-        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let temporary = url.deletingLastPathComponent()
-            .appendingPathComponent(".quota-records-\(UUID().uuidString).tmp")
-        guard fm.createFile(atPath: temporary.path, contents: data,
-                            attributes: [.posixPermissions: 0o600]) else { return }
-        if rename(temporary.path, url.path) != 0 {
-            try? fm.removeItem(at: temporary)
-        }
+        try? AtomicFileWriter.write(data, to: url)
     }
 
     /// "HH:mm" in the system time zone — the query time shown on rows and headers.

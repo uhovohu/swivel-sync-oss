@@ -4,7 +4,7 @@
 Each account lives in its own home, ~/.swivel/agy-homes/<name>, and agy follows
 $HOME to find its login there. Newer agy keeps the login in the file
 .gemini/antigravity-cli/antigravity-oauth-token; older agy kept it in the
-keychain item gemini/antigravity, read through /usr/bin/security, so each
+keychain item gemini/antigravity-unified (or gemini/antigravity), read through /usr/bin/security, so each
 home also has its own login keychain. Everything else in that home links
 back to the real one (git, ssh, gh, ~/.gemini/config ...), so only the login
 and agy's own conversations stay per account.
@@ -70,18 +70,18 @@ def accounts():
     return sorted(p.name for p in ROOT.iterdir() if (p / KEYCHAIN).exists() or (p / LOGIN_FILE).exists())
 
 
-def security(home, *args):
+def security(home, *args, timeout=None):
     env = dict(os.environ, HOME=str(home))
     return subprocess.run(["/usr/bin/security", *args], env=env, capture_output=True, text=True,
-                          stdin=subprocess.DEVNULL)
+                          stdin=subprocess.DEVNULL, timeout=timeout)
 
 
-def unlock(home):
+def unlock(home, timeout=None):
     """The account keychain's password is empty, and macOS locks it on every
     restart; unlocking first keeps `security` (and agy) from asking for it."""
     keychain = home / KEYCHAIN
     if keychain.exists():
-        security(home, "unlock-keychain", "-p", "", str(keychain))
+        security(home, "unlock-keychain", "-p", "", str(keychain), timeout=timeout)
 
 
 def reset_keychains(root):
@@ -152,7 +152,13 @@ def email(home):
         except (OSError, ValueError, AttributeError) as error:
             raise BrokenLogin(f"{file} 解析失败") from error
     unlock(home)
-    raw = security(home, "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w").stdout.strip()
+    # agy 1.5+ stores a unified sign-in as account antigravity-unified; it wins
+    # over the older antigravity item, which a fresh sign-in leaves stale.
+    raw = ""
+    for account in ("antigravity-unified", "antigravity"):
+        raw = security(home, "find-generic-password", "-s", "gemini", "-a", account, "-w").stdout.strip()
+        if raw:
+            break
     if raw.startswith("go-keyring-base64:"):
         raw = base64.b64decode(raw.split(":", 1)[1]).decode()
     try:
@@ -170,7 +176,10 @@ def link_environment(home):
             target = mine / entry.name
             if entry.name in own or target.exists() or target.is_symlink():
                 continue
-            target.symlink_to(entry)
+            try:
+                target.symlink_to(entry)
+            except FileExistsError:
+                pass  # a parallel start made it between the check and here
 
 
 def run(name, args):
@@ -226,7 +235,7 @@ class ReloginCancelled(Exception):
 def login_flow(home):
     """Run agy's sign-in in a pseudo-terminal and return its email.
 
-    Prints "URL <address>" for reopening the browser (agy opens it itself)
+    Prints "URL <address>" without launching a browser
     and takes the authorization code as a line on stdin. Closing stdin
     cancels. The caller reports OK or FAIL so relogin can restore old login
     files before announcing the outcome."""
@@ -235,14 +244,18 @@ def login_flow(home):
     unlock(home)
     pid, fd = pty.fork()
     if pid == 0:
-        os.execve(str(AGY), [str(AGY)], dict(os.environ, HOME=str(home), TERM="xterm-256color"))
+        os.execve(str(AGY), [str(AGY), "login", "--no-browser"],
+                  dict(os.environ, HOME=str(home), TERM="xterm-256color"))
     screen, url, chose, deadline = b"", None, False, time.time() + 900
     try:
         while time.time() < deadline:
             ready, _, _ = select.select([fd, sys.stdin], [], [], 1)
             if fd in ready:
                 try:
-                    screen += os.read(fd, 65536)
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    screen += chunk
                 except OSError:
                     break   # agy exited
             if sys.stdin in ready:
@@ -251,35 +264,61 @@ def login_flow(home):
                     raise LoginFailed("已取消")
                 if line.strip():
                     os.write(fd, line.strip().encode() + b"\r")
-            if not chose and b"login method" in screen:
+            if not chose and b"login method" in screen and b"https://" not in screen:
                 os.write(fd, b"\r")   # the first choice: Google OAuth
                 chose = True
             if url is None:
-                # agy prints the address as a terminal hyperlink, whole.
-                found = re.search(rb"\x1b\]8;[^;]*;(https://accounts\.google\.com/[^\x07\x1b]+)", screen)
+                # Wait for the delimiter: a long URL may span multiple reads.
+                found = re.search(rb"(https://[^\s\x07\x1b]+)(?=[\s\x07\x1b])", screen)
                 if found:
                     url = found.group(1).decode()
                     print("URL", url, flush=True)
-            try:
-                signed_in = email(home)
-            except BrokenLogin:
-                signed_in = None   # agy may still be writing the file
+        if time.time() >= deadline:
+            raise LoginFailed("登录超时")
+        _, status = os.waitpid(pid, 0)
+        pid = None
+        if status == 0:
+            signed_in = email(home)
             if signed_in:
                 return signed_in
-        raise LoginFailed("登录超时" if time.time() >= deadline else "agy 已退出")
+            raise LoginFailed("未读到登录后的账号")
+        reason = re.search(rb"(?:Error|error): ([^\r\n\x1b]+)", screen)
+        raise LoginFailed(reason.group(1).decode(errors="replace") if reason else "agy 登录失败，请检查授权码或重试")
     finally:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        os.close(fd)
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
 
 
 def login(name):
-    """Sign in without a terminal, for Swivel's settings window."""
+    """Sign in without a terminal, for Swivel's settings window. A home this
+    call created is moved to Trash again when the sign-in fails or is cancelled."""
+    fresh = not (ROOT / name).exists()
     home = create(name)
+
+    def cancelled(_signum, _frame):
+        raise LoginFailed("已取消")
+
+    signal.signal(signal.SIGTERM, cancelled)
     try:
         signed_in = login_flow(home)
+        if fresh:
+            for other in accounts():
+                if other == name:
+                    continue
+                try:
+                    taken = email(ROOT / other)
+                except BrokenLogin:
+                    continue
+                if taken and taken.lower() == signed_in.lower():
+                    raise LoginFailed(f"{signed_in} 已添加过")
     except LoginFailed as error:
+        if fresh:
+            discard(name)
         fail(str(error))
     print("OK", signed_in, flush=True)
 
@@ -363,6 +402,24 @@ def relogin(name):
     print("OK", signed_in, flush=True)
 
 
+def discard(name):
+    """Move a home to Trash and remove its command, raising on failure."""
+    home = ROOT / name
+    trash = HOME / ".Trash"
+    trash.mkdir(parents=True, exist_ok=True)
+    destination = trash / f"agy-{name}"
+    if destination.exists() or destination.is_symlink():
+        destination = trash / f"agy-{name}-{time.strftime('%Y%m%d-%H%M%S')}"
+        suffix = 2
+        while destination.exists() or destination.is_symlink():
+            destination = trash / f"agy-{name}-{time.strftime('%Y%m%d-%H%M%S')}-{suffix}"
+            suffix += 1
+    os.rename(home, destination)
+    command = BIN / f"agy-{name}"
+    if command.is_symlink():
+        command.unlink()
+
+
 def remove(name):
     """Move the account directory itself to Trash without traversing its links."""
     try:
@@ -370,19 +427,7 @@ def remove(name):
         home = ROOT / name
         if not home.exists():
             raise ValueError(f"没有叫 {name} 的账号")
-        trash = HOME / ".Trash"
-        trash.mkdir(parents=True, exist_ok=True)
-        destination = trash / f"agy-{name}"
-        if destination.exists() or destination.is_symlink():
-            destination = trash / f"agy-{name}-{time.strftime('%Y%m%d-%H%M%S')}"
-            suffix = 2
-            while destination.exists() or destination.is_symlink():
-                destination = trash / f"agy-{name}-{time.strftime('%Y%m%d-%H%M%S')}-{suffix}"
-                suffix += 1
-        os.rename(home, destination)
-        command = BIN / f"agy-{name}"
-        if command.is_symlink():
-            command.unlink()
+        discard(name)
         print("OK", flush=True)
     except Exception as error:
         fail(str(error))
@@ -397,19 +442,28 @@ def list_accounts():
         print(f"agy-{name}\t{status}")
 
 
-def models(name):
+def models(name, deadline):
     """The model names this account offers, cached for a day; None when agy can't say."""
     home = ROOT / name
     cache = home / ".agy-models"
     try:
         if time.time() - cache.stat().st_mtime < 86400:
-            return set(cache.read_text().split())
+            return set(cache.read_text().split()) or None
     except OSError:
         pass
+    if time.monotonic() >= deadline:
+        return None
     link_environment(home)
-    unlock(home)
-    result = subprocess.run([str(AGY), "models"], env=dict(os.environ, HOME=str(home)),
-                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    try:
+        unlock(home, timeout=deadline - time.monotonic())
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            return None
+        result = subprocess.run([str(AGY), "models"], env=dict(os.environ, HOME=str(home)),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=budget)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     names = {line.split("\t", 1)[0] for line in result.stdout.splitlines() if "\t" in line}
     if result.returncode or not names:
         return None
@@ -435,14 +489,21 @@ def auto(args):
     model = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--model"), "")
     model = model or next((a.split("=", 1)[1] for a in args if a.startswith("--model=")), "")
     group = "claude" if re.search(r"claude|gpt", model, re.I) else "gemini"
+    deadline = time.monotonic() + 60
     if model:
-        offered = {n: models(n) for n in names}
+        offered = {n: models(n, deadline) for n in names}
         # An account agy couldn't list stays in; only a known "no" drops it.
         names = [n for n in names if offered[n] is None or model in offered[n]]
         if not names:
             die(f"没有哪个号能用 {model}，各号的模型用 agy-<号名> models 查")
     # Ask Swivel to refresh the CLI page (it skips accounts queried in the last 3 minutes).
-    subprocess.run([str(BIN / "cli-usage")], capture_output=True)
+    budget = deadline - time.monotonic()
+    if budget > 0:
+        try:
+            subprocess.run([str(BIN / "cli-usage")], timeout=budget,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     try:
         records = json.loads(RECORDS.read_text()).get("records", {})
     except (OSError, ValueError):

@@ -10,11 +10,6 @@ final class CPASettingsModel: ObservableObject {
     @Published private(set) var connectionChecks: [String: ConnectionCheck] = [:]
     @Published private(set) var secretError: String?
 
-    struct ConnectionCheck {
-        let message: String
-        let accountCount: Int?
-    }
-
     init(store: CPAStore, section: SettingsSection, importRoot: URL = ConfigurationFileLock.root) {
         self.store = store
         self.section = section
@@ -67,32 +62,46 @@ final class CPASettingsModel: ObservableObject {
         connectionChecks[id] = nil
     }
 
-    func recordCheck(id: String, message: String, accountCount: Int? = nil) {
-        connectionChecks[id] = ConnectionCheck(message: message, accountCount: accountCount)
+    func test(id: String, operation: @escaping (String) async throws -> String?) {
+        if case .testing = connectionChecks[id] { return }
+        let pending = ConnectionCheck.testing(UUID())
+        connectionChecks[id] = pending
+        let secret = secrets[id] ?? ""
+        Task {
+            let result: ConnectionCheck
+            do {
+                let error = try await operation(secret)
+                result = error.map(ConnectionCheck.failed) ?? .connected()
+            } catch {
+                result = .failed(error.localizedDescription)
+            }
+            guard connectionChecks[id] == pending else { return }
+            connectionChecks[id] = result
+        }
     }
 
-    func perform(_ operation: () throws -> Void) {
-        do { try operation() }
-        catch { Dialogs.alert("无法保存设置", style: .warning, detail: error.localizedDescription) }
+    func row(id: String, title: String, subtitle: String? = nil, error: String?, hasResult: Bool) -> SettingsListRow {
+        if let check = connectionChecks[id] ?? error.map(ConnectionCheck.failed) {
+            return check.row(title: title, subtitle: subtitle)
+        }
+        return SettingsListRow(title: title, subtitle: subtitle, status: hasResult ? "已连接" : "尚未查询")
     }
 }
-private struct CPASettingsCPADraft: Identifiable, Equatable {
+struct CPASettingsCPADraft: Identifiable, Equatable {
     var id: String
     var name: String
     var baseURL: String
     var secret: String
-    var isNew: Bool
 
     init(source: CPASource? = nil, secret: String = "") {
         id = source?.id ?? UUID().uuidString
         name = source?.name ?? ""
         baseURL = source?.baseURL ?? "https://"
         self.secret = secret
-        isNew = source == nil
     }
 }
 
-private struct CPASettingsAPIDraft: Identifiable {
+struct CPASettingsAPIDraft: Identifiable {
     var id: String
     var kind: APIKind
     var name: String
@@ -131,182 +140,101 @@ enum SettingsSection: Equatable {
 struct CPASettingsView: View {
     @ObservedObject var model: CPASettingsModel
     @ObservedObject var store: CPAStore
-    let openCPASettings: () -> Void
+    var initialSelection: String? = nil
     @State private var cpaDraft: CPASettingsCPADraft?
     @State private var apiDraft: CPASettingsAPIDraft?
-    @State private var cpaReorder = SettingsReorderState()
-    @State private var apiReorder = SettingsReorderState()
 
     var body: some View {
         let isCPA = model.section == .cpa
-        return VStack(alignment: .leading, spacing: 0) {
-            if let error = model.secretError {
-                Text(error)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color(.systemOrange))
-                    .padding(.bottom, 6)
-            }
-            SettingsGroup {
-                if isCPA {
-                    let results = store.cpaResults
-                    let sources = SettingsOrdering.reorder(
-                        store.sources, ids: cpaReorder.orderedIDs ?? store.sources.map(\.id)
-                    ) ?? store.sources
-                    ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
-                        if index > 0 { Divider() }
-                        cpaRow(source, result: results[source.id])
+        VStack(alignment: .leading, spacing: 14) {
+            SourceAccountsSection(store: store, isCPA: isCPA)
+            if isCPA {
+                let results = store.cpaResults
+                SettingsList(
+                    title: "CPA",
+                    notice: model.secretError,
+                    items: store.sources,
+                    empty: "无 CPA",
+                    add: { cpaDraft = CPASettingsCPADraft() },
+                    remove: removeCPA,
+                    onReorder: { ids in Dialogs.savingAlert { try store.reorderCPA(ids) } },
+                    selection: initialSelection,
+                    onAction: { source in
+                        model.test(id: source.id) { secret in
+                            _ = try await CPAQuotaClient().authFiles(source: source, secret: secret)
+                            return nil
+                        }
+                    },
+                    row: { source in
+                        let result = results[source.id]
+                        return model.row(id: source.id, title: source.name, error: result?.error, hasResult: result?.fetchedAt != nil)
+                    },
+                    onEdit: { source in
+                        cpaDraft = CPASettingsCPADraft(source: source, secret: model.secrets[source.id] ?? "")
                     }
-                    if !store.sources.isEmpty { Divider() }
-                    SettingsAddRow(title: "添加 CPA…") { cpaDraft = CPASettingsCPADraft() }
-                } else {
-                    let results = store.apiResults
-                    let sources = SettingsOrdering.reorder(
-                        store.apiSources, ids: apiReorder.orderedIDs ?? store.apiSources.map(\.id)
-                    ) ?? store.apiSources
-                    ForEach(Array(sources.enumerated()), id: \.element.id) { index, source in
-                        if index > 0 { Divider() }
-                        apiRow(source, result: results[source.id])
+                ) {}
+            } else {
+                let results = store.apiResults
+                SettingsList(
+                    title: "API",
+                    notice: model.secretError,
+                    items: store.apiSources,
+                    empty: "无 API",
+                    add: { apiDraft = CPASettingsAPIDraft() },
+                    remove: removeAPI,
+                    onReorder: { ids in Dialogs.savingAlert { try store.reorderAPI(ids) } },
+                    selection: initialSelection,
+                    onAction: { source in
+                        model.test(id: source.id) { secret in
+                            if source.kind == .gemini {
+                                return await CPAQuotaClient().fetchAPI(source: source, secret: secret,
+                                                                       cpaSources: store.billingSources(for: source)).error
+                            }
+                            return await CPAQuotaClient().testAPIConnection(source: source, secret: secret)
+                        }
+                    },
+                    row: { source in
+                        let result = results[source.id]
+                        return model.row(id: source.id, title: source.kind.title, subtitle: source.name,
+                                         error: result?.error, hasResult: result != nil)
+                    },
+                    onEdit: { source in
+                        apiDraft = CPASettingsAPIDraft(source: source, secret: model.secrets[source.id] ?? "")
                     }
-                    if !store.apiSources.isEmpty { Divider() }
-                    SettingsAddRow(title: "添加 API…") { apiDraft = CPASettingsAPIDraft() }
+                ) {
+                    SettingsPageHelpButton()
                 }
             }
         }
-        .font(.system(size: 13))
-        .settingsPageContent(bottom: isCPA ? 0 : 22)
         .sheet(item: $cpaDraft) { draft in
             CPASettingsCPAForm(model: model, draft: draft)
         }
         .sheet(item: $apiDraft) { draft in
-            CPASettingsAPIForm(model: model, store: store, draft: draft, openCPASettings: openCPASettings)
+            CPASettingsAPIForm(model: model, store: store, draft: draft)
         }
     }
 
-    private func cpaRow(_ source: CPASource, result: CPAResult?) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(source.name).font(.system(size: 13))
-                    connectionStatus(id: source.id, error: result?.error,
-                                     hasResult: result?.fetchedAt != nil)
-                }
-                Text(cpaDetail(source, result: result)).font(.system(size: 11)).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle).help(source.baseURL)
-            }
-            Spacer(minLength: 4)
-            rowActions(edit: { cpaDraft = CPASettingsCPADraft(source: source, secret: model.secrets[source.id] ?? "") },
-                       remove: {
-                guard Dialogs.confirm(title: "删除 CPA「\(source.name)」？", message: "会移除这台 CPA 的配置和管理密钥。", confirmTitle: "删除") else { return }
-                model.perform { try store.removeCPA(id: source.id) }
-            })
-        }
-        .settingsRow()
-        .settingsReorderable(id: source.id, ids: store.sources.map(\.id), state: $cpaReorder) { ids in
-            model.perform { try store.reorderCPA(ids) }
-        }
+    private func removeCPA(_ source: CPASource) {
+        guard Dialogs.confirm(title: "删除 CPA？", message: "「\(source.name)」的配置和管理密钥将被移除。", confirmTitle: "删除") else { return }
+        Dialogs.savingAlert { try store.removeCPA(id: source.id) }
     }
 
-    private func cpaDetail(_ source: CPASource, result: CPAResult?) -> String {
-        if let result, result.fetchedAt != nil {
-            return "\(source.baseURL) · \(result.accounts.count) 账号"
-        }
-        if let count = model.connectionChecks[source.id]?.accountCount {
-            return "\(source.baseURL) · \(count) 账号"
-        }
-        return "\(source.baseURL) · 账号数未知"
-    }
-
-    private func apiRow(_ source: APISource, result: APIBalance?) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(source.kind.title).font(.system(size: 13))
-                    Text(source.name).font(.system(size: 11)).foregroundStyle(.secondary)
-                    connectionStatus(id: source.id, error: result?.error, hasResult: result != nil)
-                }
-                Text(apiDetail(source)).font(.system(size: 11)).foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 4)
-            rowActions(edit: { apiDraft = CPASettingsAPIDraft(source: source, secret: model.secrets[source.id] ?? "") },
-                       remove: {
-                let message = source.kind.requiresSecret ? "会移除这条 API 的配置和密钥。" : "会移除这条 API 的配置。"
-                guard Dialogs.confirm(title: "删除 API「\(source.name)」？", message: message, confirmTitle: "删除") else { return }
-                model.perform { try store.removeAPI(id: source.id) }
-            })
-        }
-        .settingsRow()
-        .settingsReorderable(id: source.id, ids: store.apiSources.map(\.id), state: $apiReorder) { ids in
-            model.perform { try store.reorderAPI(ids) }
-        }
-    }
-
-    private func apiDetail(_ source: APISource) -> String {
-        switch source.kind {
-        case .gemini:
-            let count = source.cpaBilling.count
-            return count == 0 ? "未选 CPA 上游" : "已选 \(count) 条 CPA 上游"
-        case .exa:
-            let amount = source.grantAmount.map { "$\($0.formatted(.number.precision(.fractionLength(0...2))))" } ?? "—"
-            return "本地记账 · 每月 \(amount)"
-        case .parallel:
-            return "官方接口"
-        default:
-            break
-        }
-        let secret = model.secrets[source.id] ?? ""
-        var detail = secret.isEmpty ? "未读取密钥" : "密钥尾号 \(secret.suffix(4))"
-        if source.kind == .openAI || source.kind == .claudeGrant, let day = source.grantDay, let amount = source.grantAmount {
-            detail += " · 每月 \(day) 号发 $\(amount.formatted(.number.precision(.fractionLength(0...2))))"
-        }
-        return detail
-    }
-
-    @ViewBuilder
-    private func connectionStatus(id: String, error: String?, hasResult: Bool) -> some View {
-        if let error = error {
-            Text(error).foregroundStyle(.secondary)
-                .font(.system(size: 11)).lineLimit(1).frame(maxWidth: 140).help(error)
-        } else if hasResult {
-            Text("已连接").foregroundStyle(.secondary).font(.system(size: 11))
-        } else if let check = model.connectionChecks[id] {
-            Text("已连接")
-                .foregroundStyle(.secondary)
-                .font(.system(size: 11)).lineLimit(1).frame(maxWidth: 140).help(check.message)
-        } else {
-            Text("尚未查询")
-                .foregroundStyle(Color.secondary)
-                .font(.system(size: 11))
-        }
-    }
-
-    private func rowActions(edit: @escaping () -> Void, remove: @escaping () -> Void) -> some View {
-        HStack(spacing: 12) {
-            SettingsIconButton("square.and.pencil", help: "编辑", action: edit)
-            SettingsIconButton("trash", help: "删除", action: remove)
-        }
+    private func removeAPI(_ source: APISource) {
+        let message = source.kind.requiresSecret ? "「\(source.name)」的配置和密钥将被移除。" : "「\(source.name)」的配置将被移除。"
+        guard Dialogs.confirm(title: "删除 API？", message: message, confirmTitle: "删除") else { return }
+        Dialogs.savingAlert { try store.removeAPI(id: source.id) }
     }
 }
 
 @MainActor
-private struct CPASettingsCPAForm: View {
+struct CPASettingsCPAForm: View {
     @ObservedObject var model: CPASettingsModel
     @State var draft: CPASettingsCPADraft
     @Environment(\.dismiss) private var dismiss
-    @State private var isTesting = false
     @State private var message: String?
-    @State private var succeeded = false
-    @State private var testedAccountCount: Int?
 
     private var normalizedURL: String {
         CPAAddress.normalized(draft.baseURL)
-    }
-
-    private var validationError: String? {
-        if draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请填写名称。" }
-        guard CPAAddress.isValid(normalizedURL) else { return "地址须为有效的 https:// 地址。" }
-        if draft.secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请填写管理密钥。" }
-        return nil
     }
 
     private var source: CPASource {
@@ -314,80 +242,40 @@ private struct CPASettingsCPAForm: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(draft.isNew ? "添加 CPA" : "编辑 CPA").font(.headline)
-            Form {
-                TextField("名称", text: $draft.name)
-                TextField("地址", text: $draft.baseURL)
-                SecureField("管理密钥", text: $draft.secret)
-            }
-            .textFieldStyle(.roundedBorder)
-            .disabled(isTesting)
-            feedback
-            HStack {
-                Button("测试连接") { testConnection() }.disabled(validationError != nil || isTesting)
-                if isTesting { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") { save() }.keyboardShortcut(.defaultAction)
-                    .disabled(validationError != nil || isTesting)
-            }
-        }
-        .padding(18).frame(width: 460)
-        .onChange(of: draft) { _ in clearFeedback() }
-    }
-
-    private var feedback: some View {
-        Text(message ?? validationError ?? "管理密钥保存在 ~/.swivel/secrets.json 中。")
-            .font(.system(size: 12))
-            .foregroundStyle(message == nil ? Color.secondary : (succeeded ? Color(.systemGreen) : Color(.systemOrange)))
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func clearFeedback() { message = nil; succeeded = false; testedAccountCount = nil }
-
-    private func testConnection() {
-        isTesting = true
-        message = nil
-        let testedSource = source
-        let testedSecret = draft.secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
-            do {
-                let count = try await CPAQuotaClient().authFiles(source: testedSource, secret: testedSecret).count
-                succeeded = true
-                testedAccountCount = count
-                message = "已连接 · \(count) 账号"
-            } catch {
-                succeeded = false
-                message = error.localizedDescription
-            }
-            isTesting = false
-        }
+        ConnectionEditorSheet(name: $draft.name, address: $draft.baseURL, secret: $draft.secret,
+                              secretLabel: "管理密钥：", message: message, validAddress: CPAAddress.isValid(normalizedURL),
+                              emptyAddress: draft.baseURL.trimmingCharacters(in: .whitespaces).isEmpty, save: save)
+            .onChange(of: draft) { _ in message = nil }
     }
 
     private func save() {
         do {
             try model.save(source: source, secret: draft.secret.trimmingCharacters(in: .whitespacesAndNewlines))
-            if succeeded, let message = message {
-                model.recordCheck(id: source.id, message: message, accountCount: testedAccountCount)
-            }
             dismiss()
-        } catch { succeeded = false; message = error.localizedDescription }
+        } catch { message = error.localizedDescription }
     }
 }
+
 @MainActor
-private struct CPASettingsAPIForm: View {
+struct CPASettingsAPIForm: View {
     @ObservedObject var model: CPASettingsModel
     @ObservedObject var store: CPAStore
     @State var draft: CPASettingsAPIDraft
-    let openCPASettings: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var isTesting = false
     @State private var message: String?
     @State private var succeeded = false
     @State private var isAuthorizing = false
     @State private var authorizeTask: Task<Void, Never>?
-    @State private var billingGroups: [String: Result<[CPABillingCredential], Error>] = [:]
+    @State private var loadedGroups: [String: Result<[CPABillingCredential], Error>] = [:]
+#if DEBUG
+    var previewGroups: [String: Result<[CPABillingCredential], Error>]?
+#endif
+    private var billingGroups: [String: Result<[CPABillingCredential], Error>] {
+#if DEBUG
+        if let previewGroups { return previewGroups }
+#endif
+        return loadedGroups
+    }
     @State private var billingEdited = false
 
     private struct BillingQuery: Equatable {
@@ -399,12 +287,20 @@ private struct CPASettingsAPIForm: View {
     private var balance: Double? { Double(draft.balance.trimmingCharacters(in: .whitespacesAndNewlines)) }
     private var expiryText: String { draft.expiresAt.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var expiry: Date? { APISource.parseExpiryDate(expiryText) }
+    private var hasExpiry: Binding<Bool> {
+        Binding(get: { !draft.expiresAt.isEmpty },
+                set: { draft.expiresAt = $0 ? APISource.expiryDateFormatter.string(from: Date()) : "" })
+    }
+    private var expiryDate: Binding<Date> {
+        Binding(get: { expiry ?? Date() },
+                set: { draft.expiresAt = APISource.expiryDateFormatter.string(from: $0) })
+    }
     /// When spend starts counting against the entered balance: the save that set it, or this save.
     private var balanceStartText: String {
-        guard let setAt = draft.balanceSetAt, balance == draft.savedBalance else { return "保存时开始" }
+        guard let setAt = draft.balanceSetAt, balance == draft.savedBalance else { return "花费从保存时开始计算。" }
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
-        return formatter.string(from: setAt)
+        return "花费从 \(formatter.string(from: setAt)) 开始计算。"
     }
     private var isGrant: Bool { draft.kind == .openAI || draft.kind == .claudeGrant }
     private var billingQuery: BillingQuery { BillingQuery(kind: draft.kind, sources: store.sources) }
@@ -430,13 +326,12 @@ private struct CPASettingsAPIForm: View {
     }
 
     private var validationError: String? {
-        if draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请填写名称。" }
+        if draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "" }
         if draft.kind.usesEnteredBalance {
             guard let balance, balance.isFinite else { return "请填写有效的美元余额。" }
         } else if draft.kind.requiresSecret, draft.secret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "请填写密钥。"
+            return ""
         }
-        if draft.kind.usesEnteredExpiry, !expiryText.isEmpty, expiry == nil { return "到期日格式须为 YYYY-MM-DD。" }
         if draft.kind == .exa {
             guard let amount = amount, amount.isFinite, amount > 0 else { return "每月赠额须为大于 0 的美元金额。" }
         }
@@ -457,57 +352,102 @@ private struct CPASettingsAPIForm: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(draft.isNew ? "添加 API" : "编辑 API").font(.headline)
-            Form {
-                Picker("类型", selection: $draft.kind) {
-                    ForEach(APIKind.allCases, id: \.self) { kind in Text(kind.title).tag(kind) }
-                }
-                TextField("名称", text: $draft.name)
-                if draft.kind.usesEnteredBalance {
-                    TextField(draft.kind == .exa ? "永久额度（美元）" : "当前余额（美元）", text: $draft.balance)
-                    LabeledContent("花费起算") { Text(balanceStartText).foregroundStyle(.secondary) }
-                }
-                if draft.kind == .exa {
-                    TextField("每月赠额（美元）", text: $draft.grantAmount)
-                } else if draft.kind.usesEnteredExpiry {
-                    TextField("到期日（可选，YYYY-MM-DD）", text: $draft.expiresAt)
-                } else {
-                    SecureField(isGrant ? "管理员密钥" : "API 密钥", text: $draft.secret)
-                }
-                if isGrant {
-                    Stepper("每月 \(draft.grantDay) 号发放", value: $draft.grantDay, in: 1...28)
-                    TextField("每期金额（USD）", text: $draft.grantAmount)
-                }
-            }
-            .textFieldStyle(.roundedBorder)
-            .disabled(isTesting)
-            if draft.kind.supportsCPABilling {
-                billingSection
-                    .disabled(isTesting)
-            }
-            if let feedback = message ?? validationError ?? (draft.kind.requiresSecret ? "API 密钥保存在 ~/.swivel/secrets.json 中。" : nil) {
-                Text(feedback)
-                    .font(.system(size: 12))
-                    .foregroundStyle(message == nil ? Color.secondary : (succeeded ? Color(.systemGreen) : Color(.systemOrange)))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                if !draft.kind.usesEnteredBalance {
-                    Button("测试连接") { testConnection() }.disabled(validationError != nil || isTesting || isAuthorizing)
-                    if isTesting { ProgressView().controlSize(.small) }
-                    if draft.kind == .parallel {
-                        Button("重新授权") { startAuthorize() }.disabled(isTesting || isAuthorizing)
-                        if isAuthorizing { ProgressView().controlSize(.small) }
+        SourceEditorSheet(canSave: validationError == nil && !isAuthorizing, save: save) {
+            VStack(alignment: .leading, spacing: SettingsLayout.rowSpacing) {
+                SettingsSheetForm {
+                    settingsSheetRow("类型：") {
+                        if draft.isNew {
+                            Picker("", selection: $draft.kind) {
+                                ForEach(APIKind.allCases, id: \.self) { kind in Text(kind.title).tag(kind) }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .fixedSize()
+                        } else {
+                            Text(draft.kind.title).foregroundStyle(.secondary)
+                        }
+                    }
+                    settingsSheetRow("名称：") {
+                        TextField("", text: $draft.name)
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    if draft.kind.usesEnteredBalance {
+                        settingsSheetRow("赠金金额：") {
+                            TextField("", text: $draft.balance)
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    if draft.kind == .exa {
+                        settingsSheetRow("每月赠额：") {
+                            TextField("", text: $draft.grantAmount)
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    } else if draft.kind.usesEnteredExpiry {
+                        settingsSheetRow("到期日：") {
+                            HStack(spacing: 8) {
+                                Toggle("到期日", isOn: hasExpiry).labelsHidden()
+                                if hasExpiry.wrappedValue {
+                                    DatePicker("到期日", selection: expiryDate, displayedComponents: .date)
+                                        .datePickerStyle(.compact)
+                                        .labelsHidden()
+                                        .fixedSize()
+                                } else {
+                                    Text("无").foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    } else {
+                        settingsSheetRow(isGrant ? "管理员密钥：" : "API 密钥：") {
+                            SecureField("", text: $draft.secret)
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    if isGrant {
+                        settingsSheetRow("每月重置日：") {
+                            Picker("每月重置日", selection: $draft.grantDay) {
+                                ForEach(1...28, id: \.self) { day in Text("\(day)").tag(day) }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+                        settingsSheetRow("每期金额（USD）：") {
+                            TextField("", text: $draft.grantAmount)
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                        }
+                    }
+                    let feedback = message ?? validationError?.nonEmpty ?? (draft.kind.usesEnteredBalance ? balanceStartText : nil)
+                    if feedback != nil || draft.kind == .parallel {
+                        settingsSheetRow(nil) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                if let feedback {
+                                    Text(feedback)
+                                        .font(.system(size: NSFont.smallSystemFontSize))
+                                        .foregroundStyle(message == nil ? Color.secondary : (succeeded ? Color(.systemGreen) : Color(.systemOrange)))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer()
+                                if draft.kind == .parallel {
+                                    Button("重新授权") { startAuthorize() }
+                                        .disabled(isAuthorizing)
+                                    if isAuthorizing { ProgressView().controlSize(.small) }
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
                     }
                 }
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") { save() }.keyboardShortcut(.defaultAction)
-                    .disabled(validationError != nil || isTesting || isAuthorizing)
+                if draft.kind.supportsCPABilling {
+                    billingSection
+                        .padding(.top, 8)
+                }
             }
         }
-        .padding(18).frame(width: 460)
         .task(id: billingQuery) { [query = billingQuery] in await loadBilling(query) }
         .onChange(of: draft.kind) { kind in
             if APIKind.allCases.contains(where: { $0.title == draft.name }) { draft.name = kind.title }
@@ -525,60 +465,104 @@ private struct CPASettingsAPIForm: View {
         let selected = Dictionary(grouping: refs, by: \.cpa)
         let configured = Set(store.sources.map(\.id))
         let removed = refs.filter { !configured.contains($0.cpa) }
-        return GroupBox("CPA 花费") {
-            VStack(alignment: .leading, spacing: 8) {
+        let billingRows = Group {
+            VStack(alignment: .leading, spacing: 2) {
                 if store.sources.isEmpty && removed.isEmpty {
-                    Text("还没有添加 CPA").foregroundStyle(.secondary)
-                } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 12) {
-                            ForEach(store.sources) { cpa in
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(cpa.name).fontWeight(.semibold)
-                                    let refs = selected[cpa.id] ?? []
-                                    switch billingGroups[cpa.id] {
-                                    case .success(let credentials):
-                                        if credentials.isEmpty {
-                                            Text("没有可选上游").foregroundStyle(.secondary)
-                                        }
-                                        ForEach(billingOptions(credentials), id: \.value) { credential in
-                                            let ref = CPABillingRef(cpa: cpa.id, match: credential.value)
-                                            Toggle(credential.label, isOn: billingSelection(ref, selected: refs.contains(ref)))
-                                                .toggleStyle(.checkbox)
-                                        }
-                                    case .failure(let error):
-                                        Text(error.localizedDescription).foregroundStyle(Color(.systemOrange))
-                                    case nil:
-                                        ProgressView("正在读取上游…").controlSize(.small)
-                                    }
-                                    let credentials = (try? billingGroups[cpa.id]?.get()) ?? []
-                                    let values = Set(credentials.map(\.value))
-                                    ForEach(refs.filter { !values.contains($0.match) }, id: \.self) { ref in
-                                        Toggle("\(ref.match)（已保存）", isOn: billingSelection(ref, selected: true))
-                                            .toggleStyle(.checkbox)
-                                    }
-                                }
-                            }
-                            if !removed.isEmpty {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text("已移除的 CPA").fontWeight(.semibold)
-                                    ForEach(removed, id: \.self) { ref in
-                                        Toggle(ref.match, isOn: billingSelection(ref, selected: true))
-                                            .toggleStyle(.checkbox)
-                                    }
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(height: 150)
+                    Text("无 CPA，请先在 CPA 页添加")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
                 }
-                Button("添加 CPA…", action: openCPASettings)
+                ForEach(Array(store.sources.enumerated()), id: \.element.id) { groupIndex, cpa in
+                    Text(cpa.name)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.top, groupIndex == 0 ? 4 : 2)
+                        .padding(.bottom, 2)
+                    let refs = selected[cpa.id] ?? []
+                    switch billingGroups[cpa.id] {
+                    case .success(let credentials):
+                        let options = billingOptions(credentials)
+                        if options.isEmpty {
+                            Text("没有可选上游")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3)
+                        }
+                        ForEach(options, id: \.value) { credential in
+                            let ref = CPABillingRef(cpa: cpa.id, match: credential.value)
+                            billingCheckboxRow(
+                                credential.label,
+                                isOn: billingSelection(ref, selected: refs.contains(ref))
+                            )
+                        }
+                    case .failure(let error):
+                        Text(error.localizedDescription)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color(.systemOrange))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 3)
+                    case nil:
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("正在读取上游…")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                    }
+                    let credentials = (try? billingGroups[cpa.id]?.get()) ?? []
+                    let values = Set(credentials.map(\.value))
+                    let extras = refs.filter { !values.contains($0.match) }
+                    ForEach(extras, id: \.self) { ref in
+                        billingCheckboxRow(
+                            "\(ref.match)（已保存）",
+                            isOn: billingSelection(ref, selected: true)
+                        )
+                    }
+                }
+                if !removed.isEmpty {
+                    Text("已移除的 CPA")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 2)
+                        .padding(.bottom, 2)
+                    ForEach(removed, id: \.self) { ref in
+                        billingCheckboxRow(
+                            ref.match,
+                            isOn: billingSelection(ref, selected: true)
+                        )
+                    }
+                }
             }
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("CPA 金额统计")
+                .font(.system(size: 13, weight: .medium))
+            // Fits its rows; scrolls only past about twelve rows.
+            ViewThatFits(in: .vertical) {
+                billingRows
+                ScrollView { billingRows }.scrollIndicators(.visible)
+            }
+            .frame(maxHeight: CGFloat(SettingsTableMetrics.listMaxVisibleRows) * 26)
+            .settingsBorderedTable()
+        }
+    }
+
+    private func billingCheckboxRow(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(title, isOn: isOn)
+            .toggleStyle(.checkbox)
             .font(.system(size: 12))
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
             .padding(.vertical, 4)
-        }
     }
 
     private func billingOptions(_ credentials: [CPABillingCredential]) -> [CPABillingCredential] {
@@ -599,7 +583,10 @@ private struct CPASettingsAPIForm: View {
 
     private func loadBilling(_ query: BillingQuery) async {
         guard !Task.isCancelled else { return }
-        billingGroups = [:]
+#if DEBUG
+        if previewGroups != nil { return }
+#endif
+        loadedGroups = [:]
         guard query.kind.supportsCPABilling else { return }
         let client = CPAQuotaClient()
         await withTaskGroup(of: (String, Result<[CPABillingCredential], Error>).self) { group in
@@ -616,30 +603,17 @@ private struct CPASettingsAPIForm: View {
                         }
                     }
                 } catch {
-                    billingGroups[cpa.id] = .failure(error)
+                    loadedGroups[cpa.id] = .failure(error)
                 }
             }
             for await (id, result) in group {
                 guard !Task.isCancelled else { return }
-                billingGroups[id] = result
+                loadedGroups[id] = result
             }
         }
     }
 
     private func clearFeedback() { message = nil; succeeded = false }
-
-    private func testConnection() {
-        isTesting = true
-        message = nil
-        let testedSource = source
-        let testedSecret = draft.secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        Task {
-            let error = await CPAQuotaClient().testAPIConnection(source: testedSource, secret: testedSecret)
-            succeeded = error == nil
-            message = error ?? "已连接"
-            isTesting = false
-        }
-    }
 
     private func startAuthorize() {
         isAuthorizing = true
@@ -665,15 +639,8 @@ private struct CPASettingsAPIForm: View {
     }
 
     private func save() {
-        if !draft.kind.requiresSecret, store.apiSources.first(where: { $0.id == draft.id })?.kind.requiresSecret == true {
-            guard Dialogs.confirm(title: "改为 \(draft.kind.title)？", message: "保存后会移除这条 API 原有的密钥。",
-                                  confirmTitle: "保存") else { return }
-        }
         do {
             try model.save(api: source, secret: draft.kind.requiresSecret ? draft.secret.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
-            if succeeded, let message = message {
-                model.recordCheck(id: source.id, message: message)
-            }
             dismiss()
         } catch { succeeded = false; message = error.localizedDescription }
     }

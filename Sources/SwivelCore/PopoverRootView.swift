@@ -15,11 +15,6 @@ struct PopoverRootView: View {
         }
         .frame(width: style.width)
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-        // The real glass is a behind-window NSVisualEffectView installed by
-        // StatusItemController (a SwiftUI blur material can't blur through
-        // the clear popover, and would just gray out flat). We layer only a
-        // legibility scrim on top so the muted row text stays readable over
-        // a bright wallpaper.
         .glassLegibilityScrim()
         // Switching pages never queries: all pages show their stored
         // records. The Claude page rebuilds its rows from stored records.
@@ -37,11 +32,11 @@ struct PopoverRootView: View {
 
             pagePicker
             if page == "CLI" {
-                CPAPageView(localStore: localStore, style: style, openSettings: actions.localSettings)
+                CPAPageView(localStore: localStore, style: style)
             } else if page == "CPA" {
-                CPAPageView(store: cpaStore, style: style, openSettings: actions.cpaSettings)
+                CPAPageView(store: cpaStore, style: style)
             } else if page == "API" {
-                APIPageView(store: cpaStore, style: style, openSettings: actions.apiSettings)
+                APIPageView(store: cpaStore, style: style)
             } else if model.accounts.isEmpty {
                 onboarding
             } else {
@@ -77,13 +72,14 @@ struct PopoverRootView: View {
         .padding(.bottom, style.headerBottom)
     }
 
-    /// Claude always; CLI, CPA and API only once something is configured
-    /// for them (their settings stay in the gear menu either way).
+    private var visibleCPACount: Int { cpaStore.sources.filter { cpaStore.showsGroup($0.id, kind: .cpa) }.count }
+    private var visibleQuickCount: Int { cpaStore.quickSources.filter { cpaStore.showsGroup($0.id, kind: .quick) }.count }
+
     private var visiblePages: [String] {
         var pages = ["Claude"]
-        if !localStore.selections.isEmpty { pages.append("CLI") }
-        if !cpaStore.sources.isEmpty || !cpaStore.quickSources.isEmpty { pages.append("CPA") }
-        if !cpaStore.apiSources.isEmpty { pages.append("API") }
+        if !localStore.accounts.isEmpty { pages.append("CLI") }
+        if visibleCPACount + visibleQuickCount > 0 { pages.append("CPA") }
+        if !cpaStore.visibleAPIs.isEmpty { pages.append("API") }
         return pages
     }
 
@@ -188,7 +184,7 @@ struct PopoverRootView: View {
         VStack(alignment: .leading, spacing: 2) {
             sectionHeader
 
-            ForEach(model.accounts) { account in
+            ForEach(model.visibleAccounts) { account in
                 AccountRowView(account: account, actions: actions, style: style)
                     .padding(.leading, 13)
                     .padding(.trailing, 8)
@@ -321,11 +317,11 @@ struct PopoverRootView: View {
 
     private var footerCount: Text? {
         switch page {
-        case "CLI": return Text("\(localStore.selections.count) CLI")
+        case "CLI": return Text("\(localStore.accounts.count) CLI")
         case "CPA":
-            let quick = cpaStore.quickSources.count
-            return Text("\(cpaStore.sources.count) CPA" + (quick > 0 ? " · \(quick) Quick" : ""))
-        case "API": return Text("\(cpaStore.apiSources.count) API")
+            let quick = visibleQuickCount
+            return Text("\(visibleCPACount) CPA" + (quick > 0 ? " · \(quick) Quick" : ""))
+        case "API": return Text("\(cpaStore.visibleAPIs.count) API")
         default: return nil
         }
     }
@@ -350,7 +346,6 @@ struct PopoverRootView: View {
                 ("预览同步…", actions.syncPreview),
                 nil,
                 ("同步设置…", actions.syncSettings),
-                ("打开备份文件夹", actions.openSyncBackups),
             ])
         } label: {
             Image(systemName: "arrow.triangle.2.circlepath")
@@ -492,12 +487,65 @@ struct RefreshButton: View {
     }
 }
 
+/// System segmented control for macOS 26+. SwiftUI's segmented Picker
+/// ignores font modifiers there, so wrap NSSegmentedControl to keep the
+/// bold 11 pt labels; small size keeps it within the popover width.
+private struct NativePageTabs: NSViewRepresentable {
+    @Binding var selection: String
+    let pages: [String]
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(labels: pages, trackingMode: .selectOne,
+                                         target: context.coordinator,
+                                         action: #selector(Coordinator.changed(_:)))
+        control.controlSize = .small
+        control.font = .boldSystemFont(ofSize: NSFont.systemFontSize(for: .small))
+        control.segmentDistribution = .fillEqually
+        control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        context.coordinator.pages = pages
+        if control.segmentCount != pages.count
+            || (0..<pages.count).contains(where: { control.label(forSegment: $0) != pages[$0] }) {
+            control.segmentCount = pages.count
+            for (i, page) in pages.enumerated() { control.setLabel(page, forSegment: i) }
+        }
+        control.selectedSegment = pages.firstIndex(of: selection) ?? -1
+    }
+
+    final class Coordinator: NSObject {
+        var selection: Binding<String>
+        var pages: [String] = []
+        init(selection: Binding<String>) { self.selection = selection }
+
+        @objc func changed(_ sender: NSSegmentedControl) {
+            let i = sender.selectedSegment
+            if pages.indices.contains(i) { selection.wrappedValue = pages[i] }
+        }
+    }
+}
+
 private struct PageTabs: View {
     @Binding var selection: String
     let pages: [String]
     @Namespace private var slider
 
     var body: some View {
+        if #available(macOS 26, *) {
+            NativePageTabs(selection: $selection, pages: pages)
+                .frame(minWidth: 0, maxWidth: .infinity)
+                .accessibilityLabel("额度页面")
+        } else {
+            legacyTabs
+        }
+    }
+
+    private var legacyTabs: some View {
         HStack(spacing: 0) {
             ForEach(pages, id: \.self) { page in
                 let selected = page == selection

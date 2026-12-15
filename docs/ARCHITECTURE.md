@@ -52,7 +52,7 @@ exactly as before.
 | `SwitchCoordinator` | Shared busy state + background-queue dispatch for switches and immediate list sync |
 | `ProfileManager` | Everything on disk: snapshots, manifests, backups, `state.json`, the keychain read |
 | `SwivelViewModel` | `ObservableObject` source of truth for the SwiftUI popover; rebuilds its published snapshot wherever the old menu was rebuilt |
-| `StatusItemController` | The translucent `NSPopover` (SwiftUI content), left/right-click routing, minimal right-click fallback `NSMenu` |
+| `StatusItemController` | Left-click toggles the translucent `NSPopover` (SwiftUI content) |
 | `PopoverRootView` / `AccountRowView` / `CPAPageView` / `APIPageView` | Four-page SwiftUI view layer, with Local and CPA sharing `CPAPageView` |
 | `SettingsWindowController` / `SettingsRootView` | One resizable Settings window with General, Claude, CLI, CPA and API pages, persistent page selection, page-visible reloads and shared native forms |
 | `Gateway` / `GatewayRowView` / `GatewaySettingsView` / `GatewayUsage` | Third-party gateway configuration, `Claude-3p` config library writes, `/v1/models` connection test and local usage ledger attribution |
@@ -99,7 +99,7 @@ Design points:
 - **`menuWillOpen` became `popoverWillShow`** (the `onWillShow` callback):
   status re-check + view-model refresh on every open, throttled inside
   `ClaudeStatusChecker`.
-- The gear menu and the right-click fallback `NSMenu` both provide
+- The gear menu provides
   **关于** (About) and **退出** (Quit).
 
 ## On-disk layout
@@ -619,8 +619,8 @@ record has `resetCredits` (including zero); the UI does not display it.
 
 ### CPA accounts and API balances
 
-The app reads each CPA's `GET /v0/management/auth-files` list. For Codex,
-Claude, Antigravity and xAI it sends `POST /v0/management/api-call` for the
+The app reads each CPA's `GET /v8/management/credentials` list. For Codex,
+Claude, Antigravity and xAI it sends `POST /v8/management/requests/api-call` for the
 chosen account. CPA replaces the `$TOKEN$` header placeholder with that
 account's credential and forwards the request to its provider. Account
 credentials never pass through Swivel. These providers do not use the
@@ -632,10 +632,10 @@ legacy general-purpose quota plugin or fall back to it:
 - Antigravity: `retrieveUserQuotaSummary` groups and buckets.
 - xAI: CLI billing's weekly credit utilization and reset time.
 
-**Gemini Web (`gemini-web2api`) is the plugin exception.** The app reads
-`GET /v0/management/plugins`, finds the plugin whose `quota_provider` matches
-the account type, then sends `POST /v0/management/plugins/<plugin ID>/quota`
-with `{auth_index}`. Its response supplies the plan and 5h/7d quota windows.
+**Gemini Web (`gemini-web2api`) and OpenCode Go (`opencode-go`) are the plugin exception.** The app reads
+`GET /v8/management/plugins`, finds the plugin whose `quota_provider` matches
+the account type, then sends `POST /v8/management/plugins/<plugin ID>/quota`
+with `{auth_index}`. Its response supplies the plan (OpenCode Go: always Go) and quota windows.
 A missing plugin or a 404 from these plugin endpoints is an error for that
 account type, not a failure of the whole CPA server. Management authentication
 errors (401/403) and connection failures still stop that server's other work.

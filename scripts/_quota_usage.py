@@ -89,7 +89,8 @@ def configuration(state, field):
     if field == "apiSources":
         keys += ("expiresAt",)
     return [{key: source[key] for key in keys if key in source}
-            for source in state.get(field, []) if isinstance(source, dict) and isinstance(source.get("id"), str)]
+            for source in state.get(field, []) if isinstance(source, dict) and isinstance(source.get("id"), str)
+            and not (field == "localLogins" and source.get("usageDisabled"))]
 
 
 def sweep(data, kind):
@@ -110,12 +111,25 @@ def refresh(path, kind, old, timeout):
     notification = "com.uhovohu.swivel-sync.refresh" + ("" if kind == "claude" else "-" + kind)
     if succeeds(["notifyutil", "-p", notification]):
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            time.sleep(0.3)
-            data = load(path)
-            if sweep(data, kind) not in (None, "", previous):
-                return data, None
-    latest = load(path)
+        seen = None
+        while (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(0.3, remaining))
+            try:
+                info = path.stat()
+            except OSError:
+                seen = None
+                continue
+            stamp = info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+            if stamp != seen:
+                data = load(path)
+                if sweep(data, kind) not in (None, "", previous):
+                    return data, None
+                seen = stamp if data is not None else None
+        latest = load(path)
+        if sweep(latest, kind) not in (None, "", previous):
+            return latest, None
+    else:
+        latest = load(path)
     return (latest if kind == "claude" else latest or old), "（刷新超时，显示的是上次的数据）"
 
 
@@ -125,14 +139,13 @@ def claude_output(data, now):
             return f"{'—':>4}  {'':<7}"
         return f"{window['pct']:>3}%  {until(window.get('resetsAt'), now, missing=''):<7}"
 
-    rows = data.get("accounts", [])
+    rows = [row for row in data.get("accounts", []) if not row.get("off")]
     width = max([len(r["name"]) for r in rows] + [4])
     print("Claude 用量")
     print(f"  {'账号':<{width - 2}}  {'5h':>4}  {'':<7}  {'7d':>4}  {'':<7}  查询时间")
     for r in rows:
         mark = "✓" if r.get("active") else " "
-        disabled = "（已关闭查询）" if r.get("off") else ""
-        print(f"{mark} {r['name']:<{width}}  {cell(r.get('fiveHour'))}  {cell(r.get('sevenDay'))}  {ago(r.get('fetchedAt'), now, minutes_only=True)}{disabled}")
+        print(f"{mark} {r['name']:<{width}}  {cell(r.get('fiveHour'))}  {cell(r.get('sevenDay'))}  {ago(r.get('fetchedAt'), now, minutes_only=True)}")
         if r.get("error"):
             print(f"    上次查询失败：{clean(r['error'])}")
 
@@ -201,14 +214,15 @@ def subscription_output(data, sources, now, kind, quick_sources=()):
             print("  没有账号" if account_list.get("accounts") is not None else "  尚未查询")
         for entry in entries:
             account_id = entry["id"]
+            if account_id in disabled_ids:
+                continue
             key = f"local/{account_id}" if local else f"{source_kind}/{identifier}/{account_id}"
             record = records.get(key, {})
             kind = entry.get("kind", "").lower()
             service = SERVICES.get(kind, entry.get("kind") or "未知服务")
-            disabled = "（已关闭查询）" if account_id in disabled_ids else ""
             plan = f"{clean(record['plan'])}  " if record.get("plan") else ""
             print(f"  {clean(service)}  {plan}"
-                  f"{clean(entry.get('email') or account_id)}  {ago(record.get('fetchedAt'), now)}{disabled}")
+                  f"{clean(entry.get('email') or account_id)}  {ago(record.get('fetchedAt'), now)}")
             if record.get("error"):
                 print(f"    上次查询失败：{clean(record['error'])}")
                 if kind == "quick":
@@ -279,8 +293,10 @@ def api_output(data, sources, now):
         sources = [{"id": key[4:], "kind": "opencode" if "subscriptionWindows" in record else ""}
                    for key, record in records.items() if key.startswith("api/")]
     groups = {}
+    disabled = set(data.get("apiUsageDisabled") or [])
     for source in sources:
-        groups.setdefault(source.get("kind", ""), []).append(source)
+        if source["id"] not in disabled:
+            groups.setdefault(source.get("kind", ""), []).append(source)
     subscriptions = False
     for kind in ("opencode", "deeprelay"):
         accounts = groups.pop(kind, [])

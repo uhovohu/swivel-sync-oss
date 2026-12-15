@@ -30,23 +30,27 @@ struct SystemSecretKeychain: SecretKeychain {
     }
 }
 
-enum SecretFileWriter {
-    static func write(_ data: Data, to url: URL) throws {
-        let fileManager = FileManager.default
+enum AtomicFileWriter {
+    static func write(_ data: Data, to url: URL, directoryPermissions: Int? = nil) throws {
+        let manager = FileManager.default
         let directory = url.deletingLastPathComponent()
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true,
-                                        attributes: [.posixPermissions: 0o700])
-        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let attributes: [FileAttributeKey: Any]? = directoryPermissions.map { [.posixPermissions: $0] }
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: attributes)
+        if let attributes { try manager.setAttributes(attributes, ofItemAtPath: directory.path) }
 
-        let temporaryURL = directory.appendingPathComponent(".secrets.json.\(UUID().uuidString).tmp")
-        guard fileManager.createFile(atPath: temporaryURL.path, contents: data,
-                                     attributes: [.posixPermissions: 0o600]) else {
-            throw POSIXError(.EIO)
-        }
-        defer { try? fileManager.removeItem(at: temporaryURL) }
-        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporaryURL.path)
-        guard rename(temporaryURL.path, url.path) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        let temporary = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.close()
+            guard rename(temporary.path, url.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } catch {
+            try? manager.removeItem(at: temporary)
+            throw error
         }
     }
 }
@@ -68,7 +72,7 @@ final class SecretStore {
          secretsURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".swivel/secrets.json"),
          lockURL: URL = ConfigurationFileLock.root.appendingPathComponent("secrets.lock"),
-         writeSecrets: @escaping (Data, URL) throws -> Void = SecretFileWriter.write) {
+         writeSecrets: @escaping (Data, URL) throws -> Void = { try AtomicFileWriter.write($0, to: $1, directoryPermissions: 0o700) }) {
         self.keychain = keychain
         self.secretsURL = secretsURL
         self.lockURL = lockURL

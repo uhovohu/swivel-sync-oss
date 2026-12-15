@@ -4,6 +4,27 @@ import Testing
 
 @Suite("CLI quota sweeps")
 struct QuotaSweepTests {
+    @Test @MainActor func burstPersistsLatestSweepAtomically() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("quota-records.json")
+        let records = QuotaRecordStore(url: url) { file, path in
+            dispatchPrecondition(condition: .notOnQueue(.main))
+            QuotaRecordStore.save(file, to: path)
+        }
+        let keys = (0..<40).map { "cpa/test/\($0)" }
+        for offset in stride(from: 0, to: keys.count, by: 4) {
+            records.markAttempt(Array(keys[offset..<(offset + 4)]))
+        }
+        for key in keys.reversed() { records.update(key) { $0.plan = key } }
+        records.mutate { $0.completeSweep(.cpa) }
+        records.flush()
+        let saved = QuotaRecordStore(url: url).file
+        #expect(saved.sweeps?["cpa"] != nil)
+        #expect(keys.allSatisfy { saved.records[$0]?.plan == $0 })
+        #expect(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int == 0o600)
+    }
+
     @Test func oldFilesDecodeWithoutSweepsOrCooldowns() throws {
         let data = Data(#"{"version":1,"records":{"cpa/a/b":{"plan":"pro"}},"cpaLists":{}}"#.utf8)
         let file = try JSONDecoder().decode(QuotaRecordFile.self, from: data)
@@ -71,6 +92,7 @@ struct QuotaSweepTests {
         records.remove("local/agy:old")
         #expect(records.record("local/agy:old") == nil)
         #expect(records.record("local/agy:keep")?.plan == "Ultra")
+        records.flush()
         #expect(QuotaRecordStore(url: url).record("local/agy:old") == nil)
         #expect(QuotaRecordStore(url: url).record("local/agy:keep")?.plan == "Ultra")
     }

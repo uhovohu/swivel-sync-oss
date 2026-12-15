@@ -152,12 +152,12 @@ struct GatewayError: LocalizedError {
 
 /// Gateway connection test: `GET <base>/v1/models`, x-api-key first, then Bearer.
 enum GatewayClient {
-    static func test(baseURL: String, apiKey: String) async -> Result<String, Error> {
+    static func test(baseURL: String, apiKey: String, authScheme: String? = nil) async -> Result<String, Error> {
         guard let url = URL(string: CPAAddress.normalized(baseURL) + "/v1/models") else {
             return .failure(GatewayError("地址无效。"))
         }
         var lastStatus = 0
-        for scheme in ["x-api-key", "bearer"] {
+        for scheme in authScheme.map({ [$0] }) ?? ["x-api-key", "bearer"] {
             var request = URLRequest(url: url, timeoutInterval: 15)
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             if scheme == "x-api-key" {

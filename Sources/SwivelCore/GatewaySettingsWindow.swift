@@ -8,8 +8,7 @@ import SwiftUI
 final class GatewaySettingsModel: ObservableObject {
     @Published private(set) var gateways: [Gateway] = []
     @Published private(set) var secrets: [String: String] = [:]
-    /// This session's connection results: message, succeeded.
-    @Published private(set) var checks: [String: (String, Bool)] = [:]
+    @Published private(set) var checks: [String: ConnectionCheck] = [:]
     @Published private(set) var secretError: String?
     @Published var draft: GatewayDraft?
 
@@ -42,7 +41,28 @@ final class GatewaySettingsModel: ObservableObject {
         try secretStore.secret(for: id)
     }
 
-    func recordCheck(_ id: String, _ message: String, ok: Bool) { checks[id] = (message, ok) }
+    func test(_ gateway: Gateway) {
+        let id = gateway.id
+        if case .testing = checks[id] { return }
+        guard let secret = secrets[id], !secret.isEmpty else {
+            checks[id] = .failed(secretError ?? "未读取密钥")
+            return
+        }
+        let pending = ConnectionCheck.testing(UUID())
+        checks[id] = pending
+        Task {
+            let result = await GatewayClient.test(baseURL: gateway.baseURL, apiKey: secret, authScheme: gateway.authScheme)
+            guard checks[id] == pending else { return }
+            recordCheck(id, result)
+        }
+    }
+
+    func recordCheck(_ id: String, _ result: Result<String, Error>) {
+        switch result {
+        case .success(let scheme): checks[id] = .connected("连接成功 · 认证方式 \(scheme)")
+        case .failure(let error): checks[id] = .failed(error.localizedDescription)
+        }
+    }
 
     /// Save the list as changed by `change`.
     func update(_ change: (inout [Gateway]) -> Void) throws {
@@ -100,7 +120,6 @@ struct GatewayDraft: Identifiable {
     var baseURL: String
     var secret: String
     var authScheme: String?
-    var isNew: Bool
 
     init(gateway: Gateway? = nil, secret: String = "") {
         id = gateway?.id ?? UUID().uuidString
@@ -108,175 +127,86 @@ struct GatewayDraft: Identifiable {
         baseURL = gateway?.baseURL ?? "https://"
         self.secret = secret
         authScheme = gateway?.authScheme
-        isNew = gateway == nil
     }
 }
 
 @MainActor
 struct GatewaySettingsView: View {
     @ObservedObject var model: GatewaySettingsModel
-    @State private var reorder = SettingsReorderState()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            SettingsSectionTitle("Gateway（第三方推理）")
-                .padding(.top, 20)
-                .padding(.bottom, 6)
-            if let error = model.secretError {
-                Text(error)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color(.systemOrange))
-                    .padding(.bottom, 6)
+        SettingsList(
+            title: "Gateway",
+            notice: model.secretError,
+            items: model.gateways,
+            empty: "无 Gateway",
+            add: { model.draft = GatewayDraft() },
+            remove: remove,
+            onReorder: { ids in Dialogs.savingAlert { try model.reorder(ids) } },
+            onAction: model.test,
+            row: row,
+            onEdit: { gateway in
+                model.draft = GatewayDraft(gateway: gateway, secret: model.secrets[gateway.id] ?? "")
             }
-            SettingsGroup {
-                let gateways = SettingsOrdering.reorder(
-                    model.gateways, ids: reorder.orderedIDs ?? model.gateways.map(\.id)
-                ) ?? model.gateways
-                ForEach(Array(gateways.enumerated()), id: \.element.id) { index, gateway in
-                    if index > 0 { Divider() }
-                    row(gateway)
-                }
-                if !model.gateways.isEmpty { Divider() }
-                SettingsAddRow(title: "添加 Gateway…") { model.draft = GatewayDraft() }
-            }
+        ) {
+            SettingsPageHelpButton()
         }
-        .padding(.horizontal, 26)
-        .padding(.bottom, 22)
-        .frame(maxWidth: .infinity, alignment: .leading)
         .sheet(item: $model.draft) { draft in
             GatewayForm(model: model, draft: draft)
         }
     }
 
-    private func row(_ gateway: Gateway) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(gateway.name).font(.system(size: 13))
-                    status(gateway.id)
-                }
-                let secret = model.secrets[gateway.id] ?? ""
-                Text(gateway.baseURL + (secret.isEmpty ? " · 未读取密钥" : " · 密钥尾号 \(secret.suffix(4))"))
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle).help(gateway.baseURL)
-            }
-            Spacer(minLength: 4)
-            HStack(spacing: 12) {
-                SettingsIconButton("square.and.pencil", help: "编辑") {
-                    model.draft = GatewayDraft(gateway: gateway, secret: model.secrets[gateway.id] ?? "")
-                }
-                SettingsIconButton("trash", help: "删除") {
-                    if model.manager.activeGateway() == gateway.id {
-                        Dialogs.alert("不能删除正在使用的 Gateway", style: .informational, detail: "先切到别的 Gateway 或 Claude 账号，再删除。")
-                        return
-                    }
-                    guard Dialogs.confirm(title: "删除 Gateway「\(gateway.name)」？", message: "会移除它的配置和密钥。",
-                                          confirmTitle: "删除") else { return }
-                    perform { try model.remove(gateway.id) }
-                }
-            }
+    private func remove(_ gateway: Gateway) {
+        if model.manager.activeGateway() == gateway.id {
+            Dialogs.alert("不能删除正在使用的 Gateway", style: .informational, detail: "先切到别的 Gateway 或 Claude 账号，再删除。")
+            return
         }
-        .settingsRow()
-        .settingsReorderable(id: gateway.id, ids: model.gateways.map(\.id), state: $reorder) { ids in
-            perform { try model.reorder(ids) }
-        }
+        guard Dialogs.confirm(title: "删除 Gateway？", message: "「\(gateway.name)」的配置和密钥将被移除。",
+                              confirmTitle: "删除") else { return }
+        Dialogs.savingAlert { try model.remove(gateway.id) }
     }
 
-    @ViewBuilder
-    private func status(_ id: String) -> some View {
-        if let check = model.checks[id] {
-            Text(check.1 ? "已连接" : check.0)
-                .foregroundStyle(.secondary)
-                .font(.system(size: 11)).lineLimit(1).frame(maxWidth: 160).help(check.0)
-        } else {
-            Text("尚未测试").foregroundStyle(Color.secondary).font(.system(size: 11))
-        }
-    }
-
-    private func perform(_ operation: () throws -> Void) {
-        do { try operation() }
-        catch { Dialogs.alert("无法保存设置", style: .warning, detail: error.localizedDescription) }
+    private func row(_ gateway: Gateway) -> SettingsListRow {
+        model.checks[gateway.id]?.row(title: gateway.name, errorWidth: 160)
+            ?? SettingsListRow(title: gateway.name, status: "未测试")
     }
 }
 
 @MainActor
-private struct GatewayForm: View {
+struct GatewayForm: View {
     @ObservedObject var model: GatewaySettingsModel
     @State var draft: GatewayDraft
     @Environment(\.dismiss) private var dismiss
     @State private var isTesting = false
     @State private var message: String?
-    /// The current address and key have been tested; `scheme` is what worked.
-    @State private var scheme: String?
-
     private var url: String { CPAAddress.normalized(draft.baseURL) }
     private var secret: String { draft.secret.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private var validationError: String? {
-        if draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请填写名称。" }
-        guard CPAAddress.isValid(url) else { return "地址须为有效的 https:// 地址。" }
-        if secret.isEmpty { return "请填写密钥。" }
-        return nil
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(draft.isNew ? "添加 Gateway" : "编辑 Gateway").font(.headline)
-            Form {
-                TextField("名称", text: $draft.name)
-                TextField("地址", text: $draft.baseURL)
-                SecureField("密钥", text: $draft.secret)
-            }
-            .textFieldStyle(.roundedBorder)
-            .disabled(isTesting)
-            Text(message ?? validationError ?? "密钥保存在 ~/.swivel/secrets.json 中。")
-                .font(.system(size: 12))
-                .foregroundStyle(message == nil ? Color.secondary
-                                 : (scheme != nil ? Color(.systemGreen) : Color(.systemOrange)))
-                .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button("测试连接") { Task { await test() } }.disabled(validationError != nil || isTesting)
-                if isTesting { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("保存") { Task { await save() } }.keyboardShortcut(.defaultAction)
-                    .disabled(validationError != nil || isTesting)
-            }
-        }
-        .padding(18).frame(width: 460)
-        .onChange(of: draft.baseURL) { _ in clearTest() }
-        .onChange(of: draft.secret) { _ in clearTest() }
-    }
-
-    private func clearTest() { message = nil; scheme = nil }
-
-    private func test() async {
-        isTesting = true
-        message = nil
-        switch await GatewayClient.test(baseURL: url, apiKey: secret) {
-        case .success(let worked):
-            scheme = worked
-            message = "连接成功 · 认证方式 \(worked)"
-        case .failure(let error):
-            scheme = nil
-            message = error.localizedDescription
-        }
-        isTesting = false
+        ConnectionEditorSheet(name: $draft.name, address: $draft.baseURL, secret: $draft.secret,
+                              message: message, isTesting: isTesting, validAddress: CPAAddress.isValid(url),
+                              emptyAddress: url.isEmpty, save: { Task { await save() } })
+            .onChange(of: draft.baseURL) { _ in message = nil }
+            .onChange(of: draft.secret) { _ in message = nil }
     }
 
     private func save() async {
-        if message == nil { await test() }
-        if scheme == nil {
-            guard Dialogs.confirm(title: "连接测试没通过，仍然保存？", message: message ?? "", confirmTitle: "仍然保存") else { return }
+        guard !isTesting else { return }
+        isTesting = true
+        defer { isTesting = false }
+        message = nil
+        let result = await GatewayClient.test(baseURL: url, apiKey: secret)
+        if case .failure(let error) = result {
+            guard Dialogs.confirm(title: "连接测试没通过，仍然保存？", message: error.localizedDescription, confirmTitle: "仍然保存") else { return }
         }
+        let scheme = try? result.get()
         let previous = model.gateways.first { $0.id == draft.id }
         let gateway = Gateway(id: draft.id, name: draft.name.trimmingCharacters(in: .whitespacesAndNewlines),
                               baseURL: url, authScheme: scheme ?? draft.authScheme ?? "x-api-key",
                               colorHex: previous?.colorHex)
         do {
             let rewrote = try model.save(gateway, secret: secret)
-            if let scheme { model.recordCheck(gateway.id, "连接成功 · 认证方式 \(scheme)", ok: true) }
-            else { model.recordCheck(gateway.id, message ?? "连接失败", ok: false) }
+            model.recordCheck(gateway.id, result)
             dismiss()
             if rewrote {
                 Dialogs.alert("已保存", style: .informational, detail: "改动在下次切换或重开 Claude 后生效。")

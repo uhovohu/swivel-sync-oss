@@ -23,8 +23,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Swivel Sync fork: APP_NAME stays "Swivel" (SPM executable + icon file
-# name); DISPLAY_NAME is the bundle / menu-bar name; own bundle ID so it
+# Swivel Sync fork: APP_NAME stays "Swivel" (SPM executable);
+# DISPLAY_NAME is the bundle / menu-bar name; own bundle ID so it
 # never collides with the official Swivel.
 APP_NAME="Swivel"
 DISPLAY_NAME="Swivel Sync"
@@ -45,9 +45,13 @@ if [[ -z "${BUILD_NUMBER:-}" ]]; then
 fi
 
 echo "==> Compiling Swivel ${MARKETING_VERSION} (build ${BUILD_NUMBER})"
-swift build -c release
+# The swiftbuild engine (default since Swift 6.4) stamps the binary with the
+# deployment target as its SDK version, so macOS treats the app as built
+# against the macOS 13 SDK and withholds the current system look.
+BUILD_FLAGS=(-c release --build-system native)
+swift build "${BUILD_FLAGS[@]}" 2>&1 | { grep -v "'--build-system native' has been deprecated" || true; }
 
-BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
+BIN_PATH="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path 2>/dev/null)/${APP_NAME}"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Build failed: $BIN_PATH not found" >&2
     exit 1
@@ -59,18 +63,16 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/bin"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/${APP_NAME}"
 
-# App icon. Without this the bundle has no icon at all and Finder shows the
-# generic blank-application placeholder — in the DMG, in /Applications, and
-# in Open With. Regenerate with: swift Resources/icon-render.swift && \
-#   iconutil -c icns Swivel.iconset -o Resources/Swivel.icns
-if [[ -f Resources/${APP_NAME}.icns ]]; then
-    cp "Resources/${APP_NAME}.icns" "$APP_DIR/Contents/Resources/${APP_NAME}.icns"
-else
-    echo "    (note: Resources/${APP_NAME}.icns missing — app will have no icon)"
-fi
+# Icon Composer file: only the arrows artwork layer; macOS draws the tile, glass and
+# appearance variants. actool also writes AppIcon.icns for macOS 13–15.
+xcrun actool Resources/AppIcon.icon --compile "$APP_DIR/Contents/Resources" \
+    --platform macosx --minimum-deployment-target 13.0 --app-icon AppIcon \
+    --output-partial-info-plist "$BUILD_DIR/icon.plist" --output-format human-readable-text
+test -s "$APP_DIR/Contents/Resources/Assets.car"
+test -s "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-# Swivel Sync: monochrome menu bar icons (template images).
-for icon in MenuBarIcon.png MenuBarSync.png; do
+# Swivel Sync: monochrome icons (template images): menu bar, Settings tabs.
+for icon in MenuBarIcon.png MenuBarSync.png Settings{General,Claude,CLI,CPA,API}.pdf; do
     if [[ -f "Resources/$icon" ]]; then
         cp "Resources/$icon" "$APP_DIR/Contents/Resources/$icon"
     fi
@@ -102,8 +104,6 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <string>${MARKETING_VERSION}</string>
     <key>CFBundleExecutable</key>
     <string>${APP_NAME}</string>
-    <key>CFBundleIconFile</key>
-    <string>${APP_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSApplicationCategoryType</key>
@@ -121,6 +121,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+/usr/libexec/PlistBuddy -c "Merge $BUILD_DIR/icon.plist" "$APP_DIR/Contents/Info.plist"
 
 # ---------------------------------------------------------------------------
 # Code signing
@@ -164,6 +165,9 @@ case "${1:-}" in
             rm -rf "$DEST"
         fi
         cp -R "$APP_DIR" "$DEST"
+        # Only the installed copy should be registered under the bundle ID.
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+            -u "$APP_DIR" 2>/dev/null || true
         echo "==> Installed to $DEST"
         echo "Launch with: open \"$DEST\""
         ;;

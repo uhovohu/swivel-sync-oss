@@ -2,6 +2,14 @@ import Foundation
 import Testing
 @testable import SwivelCore
 
+private extension CPAQuotaClient {
+    static func parseDeepRelay(subscriptionData: Data, balanceData: Data? = nil) throws -> APIBalance {
+        let subscription = try JSONSerialization.jsonObject(with: subscriptionData) as? [String: Any]
+        let balance = balanceData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        return try parseDeepRelay(subscription: subscription ?? [:], balance: balance)
+    }
+}
+
 private let deepRelaySubscriptionJSON = """
 {"subscribed":true,"status":"active","cancel_at_period_end":false,
  "current_period_start":"2026-12-04T03:34:35Z","current_period_end":"2027-01-04T03:34:35Z",

@@ -65,7 +65,7 @@ The commands ship with the app and are linked into `~/.local/bin` on first launc
 
 ## Install
 
-Requires macOS 13 or later and Claude Desktop. Building from source requires Swift 5.9 or later; command-line usage scripts require Python 3.
+Requires macOS 13 or later and Claude Desktop. Building from source requires Xcode 26 or later; command-line usage scripts require Python 3.
 
 ### Download
 

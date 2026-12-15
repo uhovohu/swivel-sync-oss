@@ -12,22 +12,16 @@ enum KeychainError: LocalizedError {
 /// Read Claude's cookie encryption key. Writing it would change its Keychain access permissions.
 enum KeychainHelper {
     static func readSafeStorageKey() throws -> String {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        proc.arguments = ["find-generic-password", "-s", "Claude Safe Storage", "-a", "Claude Key", "-w"]
-        let out = Pipe()
-        let err = Pipe()
-        proc.standardOutput = out
-        proc.standardError = err
-        do { try proc.run() } catch {
+        let result: Subprocess.Result
+        do {
+            result = try Subprocess.run(URL(fileURLWithPath: "/usr/bin/security"),
+                ["find-generic-password", "-s", "Claude Safe Storage", "-a", "Claude Key", "-w"], stderr: .capture)
+        } catch {
             throw KeychainError.runFailed(-1, "failed to launch: \(error.localizedDescription)")
         }
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else {
-            let message = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            throw KeychainError.runFailed(proc.terminationStatus, message)
+        guard result.status == 0 else {
+            throw KeychainError.runFailed(result.status, String(data: result.error, encoding: .utf8) ?? "")
         }
-        let key = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        return key.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (String(data: result.output, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

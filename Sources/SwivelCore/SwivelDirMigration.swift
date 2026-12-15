@@ -45,21 +45,10 @@ struct SwivelDirMigration {
 
     private func migrateAgyHomes() {
         guard let agyScriptURL else { return }
-        let process = Process()
-        process.executableURL = agyScriptURL
-        process.arguments = ["migrate"]
-        var environment = ProcessInfo.processInfo.environment
-        environment["HOME"] = home.path
-        process.environment = environment
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = output
         do {
-            try process.run()
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            if process.terminationStatus != 0 {
+            let result = try Subprocess.run(agyScriptURL, ["migrate"], home: home, stderr: .merged)
+            let text = String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if result.status != 0 {
                 NSLog("Swivel agy migration failed: %@", text)
             } else if !text.isEmpty {
                 NSLog("Swivel agy migration: %@", text)

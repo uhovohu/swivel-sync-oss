@@ -35,16 +35,9 @@ enum ProfileError: LocalizedError {
         case .incompleteSwitch(let target):
             return "上一次切换到「\(target)」未完成，当前实时目录状态不确定，已拒绝自动回存或切换到别的账号。可以再切换到「\(target)」重试；或者先打开 Claude 确认登录状态，再用「添加账号…」重新保存当前账号。"
         case .gatewayActive:
-            return "网关模式下不能保存账号快照，先切回官方账号。"
+            return "Gateway 模式下不能保存账号快照，先切回官方账号。"
         }
     }
-}
-
-/// One saved backup of a profile's Claude snapshot, kept under the profile
-/// directory as `Claude.backup.<timestamp>`. Listed in deletion confirmations.
-struct BackupInfo {
-    let directoryName: String   // e.g. "Claude.backup.20260417-142205"
-    let date: Date
 }
 
 struct ClaudeAppHooks: Sendable {
@@ -195,9 +188,8 @@ final class ProfileManager: @unchecked Sendable {
 
     // MARK: - Public API
 
-    /// Return an existing account's exact directory name.
-    func existingProfileName(matching name: String) -> String? {
-        listProfiles().contains(name) ? name : nil
+    func hasProfile(_ name: String) -> Bool {
+        listProfiles(order: []).contains(name)
     }
 
     /// Non-nil when a previous switch began modifying the live Claude directory
@@ -209,12 +201,20 @@ final class ProfileManager: @unchecked Sendable {
     /// Snapshot of `Claude/` inside the given profile, or `nil` if the
     /// profile doesn't exist / hasn't been saved yet.
     func snapshotClaudeDir(for profile: String) -> URL? {
-        guard let resolved = existingProfileName(matching: profile) else { return nil }
+        guard hasProfile(profile) else { return nil }
+        return snapshotDirForListedProfile(profile)
+    }
+
+    func snapshotDirForListedProfile(_ resolved: String) -> URL? {
         let dir = profilesDir.appendingPathComponent(resolved).appendingPathComponent("Claude")
         return fm.fileExists(atPath: dir.path) ? dir : nil
     }
 
     func listProfiles() -> [String] {
+        listProfiles(order: readState()["order"] as? [String] ?? [])
+    }
+
+    func listProfiles(order: [String]) -> [String] {
         guard let entries = try? fm.contentsOfDirectory(
             at: profilesDir,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -225,7 +225,6 @@ final class ProfileManager: @unchecked Sendable {
             .map { $0.lastPathComponent }
         // Swivel Sync: user-defined order from state.json "order"; accounts
         // not listed (e.g. newly added) go after, alphabetically.
-        let order = readState()["order"] as? [String] ?? []
         let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         return names.sorted { a, b in
             let ra = rank[a] ?? Int.max, rb = rank[b] ?? Int.max
@@ -233,20 +232,52 @@ final class ProfileManager: @unchecked Sendable {
         }
     }
 
-    /// Swivel Sync: accounts whose usage is not queried.
-    func usageDisabled() -> [String] {
-        readState()["usageDisabled"] as? [String] ?? []
+    struct MenuState {
+        let profiles: [String]
+        let active: String?
+        let incomplete: String?
+        let colors: [String: String]
+        let disabled: Set<String>
+        let hidden: Set<String>
+        let gateways: [Gateway]
+        let activeGateway: String?
+        let syncNotify: Bool
+
+        var toolTip: String {
+            if let incomplete { return "Swivel Sync — 切换到 \(incomplete) 未完成" }
+            let gateway = gateways.first { $0.id == activeGateway }
+            if let name = gateway?.name ?? active { return "Swivel Sync — 当前：\(name)" }
+            return "Swivel Sync — 未选账号"
+        }
+    }
+
+    func menuState() -> MenuState {
+        let state = readState()
+        return MenuState(profiles: listProfiles(order: state["order"] as? [String] ?? []),
+                         active: state["activeProfile"] as? String,
+                         incomplete: state["incompleteSwitch"] as? String,
+                         colors: state["colors"] as? [String: String] ?? [:],
+                         disabled: Set(state["usageDisabled"] as? [String] ?? []),
+                         hidden: Set(state["hidden"] as? [String] ?? []),
+                         gateways: Self.sources([Gateway].self, from: state["gateways"]) ?? [],
+                         activeGateway: state["activeGateway"] as? String,
+                         syncNotify: state["syncNotify"] as? Bool ?? false)
     }
 
     func toggleUsage(for profile: String) throws {
+        try toggleMembership(profile, key: "usageDisabled")
+    }
+
+    func toggleHidden(for profile: String) throws {
+        try toggleMembership(profile, key: "hidden")
+    }
+
+    private func toggleMembership(_ profile: String, key: String) throws {
         try updateState { state in
-            var disabled = state["usageDisabled"] as? [String] ?? []
-            if disabled.contains(profile) {
-                disabled.removeAll { $0 == profile }
-            } else {
-                disabled.append(profile)
-            }
-            state["usageDisabled"] = disabled
+            var names = state[key] as? [String] ?? []
+            if names.contains(profile) { names.removeAll { $0 == profile } }
+            else { names.append(profile) }
+            state[key] = names
         }
     }
 
@@ -256,22 +287,36 @@ final class ProfileManager: @unchecked Sendable {
         readState()["syncDisabled"] as? [String] ?? []
     }
 
-    /// How many sync backups to keep; nil = never prune (until confirmed).
-    func syncBackupKeep() -> Int? {
-        readState()["backupKeep"] as? Int
+    struct SyncState {
+        let order: [String]
+        let active: String?
+        let gatewayActive: Bool
+        let overrides: [String: String]
+        let disabled: Set<String>
+        let onSwitch: Bool
+        let failAbort: Bool
+        let deletes: Bool
+        let notify: Bool
+        let keep: Int?
     }
 
-    // Swivel Sync: sync settings, stored in state.json.
-    private func syncBool(_ key: String, default def: Bool) -> Bool {
-        readState()[key] as? Bool ?? def
+    func syncState() -> SyncState {
+        let state = readState()
+        return SyncState(order: state["order"] as? [String] ?? [], active: state["activeProfile"] as? String,
+                         gatewayActive: state["activeGateway"] is String,
+                         overrides: state["syncDirOverrides"] as? [String: String] ?? [:],
+                         disabled: Set(state["syncDisabled"] as? [String] ?? []),
+                         onSwitch: state["syncOnSwitch"] as? Bool ?? true,
+                         failAbort: state["syncFailAbort"] as? Bool ?? true,
+                         deletes: state["syncDeletes"] as? Bool ?? true,
+                         notify: state["syncNotify"] as? Bool ?? false, keep: state["backupKeep"] as? Int)
     }
-    var syncOnSwitch: Bool { syncBool("syncOnSwitch", default: true) }
-    var syncFailAbort: Bool { syncBool("syncFailAbort", default: true) }
-    var syncDeletes: Bool { syncBool("syncDeletes", default: true) }
-    var syncNotify: Bool { syncBool("syncNotify", default: false) }
-    func syncDirOverrides() -> [String: String] {
-        readState()["syncDirOverrides"] as? [String: String] ?? [:]
-    }
+
+    /// How many sync backups to keep; nil = never prune (until confirmed).
+    func syncBackupKeep() -> Int? { syncState().keep }
+
+    var syncDeletes: Bool { syncState().deletes }
+    func syncDirOverrides() -> [String: String] { syncState().overrides }
 
     func cpaSources() -> [CPASource] {
         Self.sources([CPASource].self, from: readState()["cpaSources"]) ?? []
@@ -304,7 +349,7 @@ final class ProfileManager: @unchecked Sendable {
     }
 
     func saveGateways(_ gateways: [Gateway]) throws {
-        try setStateValue("gateways", JSONSerialization.jsonObject(with: JSONEncoder().encode(gateways)))
+        try setEncodedStateValue("gateways", gateways)
     }
 
     /// The gateway Claude Desktop was last pointed at by Swivel; nil = official.
@@ -340,12 +385,44 @@ final class ProfileManager: @unchecked Sendable {
     }
 
     func localLogins() -> [LocalLoginSelection] {
-        Self.sources([LocalLoginSelection].self, from: readState()["localLogins"] as? [[String: String]]) ?? []
+        Self.sources([LocalLoginSelection].self, from: readState()["localLogins"]) ?? []
+    }
+
+    func localLoginDetails() -> [String: LocalLoginDetails] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let state = readState()
+        var details = Self.sources([String: LocalLoginDetails].self, from: state["localLoginDetails"]) ?? [:]
+        guard var rows = state["localLogins"] as? [[String: Any]], rows.contains(where: { $0["plan"] != nil }) else {
+            return details
+        }
+        for index in rows.indices {
+            guard let plan = rows[index].removeValue(forKey: "plan") as? String,
+                  let id = rows[index]["id"] as? String, id != "agy", details[id]?.plan == nil,
+                  !plan.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            details[id, default: LocalLoginDetails()].plan = plan
+        }
+        try? updateState { state in
+            state["localLoginDetails"] = try encodedStateValue(details)
+            state["localLogins"] = rows
+        }
+        return details
+    }
+
+    func saveLocalLoginDetails(_ details: [String: LocalLoginDetails]) throws {
+        try setEncodedStateValue("localLoginDetails", details)
     }
 
     func saveLocalLogins(_ selections: [LocalLoginSelection]) throws {
-        let data = try JSONEncoder().encode(selections)
-        try setStateValue("localLogins", JSONSerialization.jsonObject(with: data))
+        try setEncodedStateValue("localLogins", selections)
+    }
+
+    private func encodedStateValue<Value: Encodable>(_ value: Value) throws -> Any {
+        try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
+    }
+
+    func setEncodedStateValue<Value: Encodable>(_ key: String, _ value: Value) throws {
+        try setStateValue(key, encodedStateValue(value))
     }
 
     /// Set (or, with nil, remove) one top-level key in state.json.
@@ -356,7 +433,7 @@ final class ProfileManager: @unchecked Sendable {
                apis.contains(where: { $0["cpaUpstream"] != nil }),
                let migrated = Self.apiSources(in: state) {
                 // Pin legacy refs to the CPA IDs in state before changing the CPA list.
-                state["apiSources"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(migrated))
+                state["apiSources"] = try encodedStateValue(migrated)
             }
             state[key] = value
         }
@@ -398,12 +475,12 @@ final class ProfileManager: @unchecked Sendable {
     func moveProfile(_ name: String, by offset: Int) throws {
         try updateState { state in
             var list = listProfiles()
-            guard let i = list.firstIndex(of: name) else {
+            guard list.contains(name) else {
                 throw ProfileError.profileNotFound(name)
             }
-            let j = i + offset
-            guard list.indices.contains(j) else { return }
-            list.swapAt(i, j)
+            let hidden = Set(state["hidden"] as? [String] ?? [])
+            let current = state["activeGateway"] == nil ? state["activeProfile"] as? String : nil
+            SettingsOrdering.moveVisible(name, by: offset, in: &list) { $0 == current || !hidden.contains($0) }
             state["order"] = list
         }
     }
@@ -456,31 +533,31 @@ final class ProfileManager: @unchecked Sendable {
     /// account's saved settings so a later account with the same name starts clean.
     func delete(profile name: String) throws {
         try tryLocked {
-            guard let canonical = existingProfileName(matching: name) else {
+            guard hasProfile(name) else {
                 throw ProfileError.profileNotFound(name)
             }
             // The account in use can't be deleted; switch away first. In
             // gateway mode activeProfile is just the parked official login,
             // not in use, so it may be deleted.
-            if activeGateway() == nil && activeProfile() == canonical {
-                throw ProfileError.activeAccount(canonical)
+            if activeGateway() == nil && activeProfile() == name {
+                throw ProfileError.activeAccount(name)
             }
-            let dir = profilesDir.appendingPathComponent(canonical)
+            let dir = profilesDir.appendingPathComponent(name)
             try fm.removeItem(at: dir)
             try updateState { state in
                 for key in ["activeProfile", "incompleteSwitch"] {
-                    if let current = state[key] as? String, current == canonical {
+                    if let current = state[key] as? String, current == name {
                         state.removeValue(forKey: key)
                     }
                 }
-                for key in ["usageDisabled", "order", "syncDisabled"] {
+                for key in ["usageDisabled", "hidden", "order", "syncDisabled"] {
                     if let list = state[key] as? [String] {
-                        state[key] = list.filter { $0 != canonical }
+                        state[key] = list.filter { $0 != name }
                     }
                 }
                 for key in ["colors", "syncDirOverrides"] {
                     if var map = state[key] as? [String: String] {
-                        map.removeValue(forKey: canonical)
+                        map.removeValue(forKey: name)
                         state[key] = map
                     }
                 }
@@ -491,7 +568,8 @@ final class ProfileManager: @unchecked Sendable {
     /// Refresh the snapshot of the currently-active account from Claude's
     /// live state. Same rotation/prune semantics as `saveCurrent(as:)` but
     /// no dialog — used for one-click "Update <Account>".
-    func updateCurrent() throws {
+    @discardableResult
+    func updateCurrent() throws -> String {
         try tryLocked {
             if activeGateway() != nil { throw ProfileError.gatewayActive }
             if let incomplete = incompleteSwitchTarget() {
@@ -505,6 +583,7 @@ final class ProfileManager: @unchecked Sendable {
             let target = profilesDir.appendingPathComponent(active)
             try saveSnapshot(into: target, includeKeychainKey: true)
             pruneBackups(in: target)
+            return active
         }
     }
 
@@ -518,36 +597,36 @@ final class ProfileManager: @unchecked Sendable {
         try validateProfileName(trimmed)
 
         try tryLocked {
-            guard let actualOldName = existingProfileName(matching: oldName) else {
+            guard hasProfile(oldName) else {
                 throw ProfileError.profileNotFound(oldName)
             }
-            guard actualOldName != trimmed else { return }
+            guard oldName != trimmed else { return }
 
             if listProfiles().contains(where: { $0.lowercased() == trimmed.lowercased() }) {
                 throw ProfileError.invalidName("已经有名为「\(trimmed)」的账号。")
             }
 
-            let oldDir = profilesDir.appendingPathComponent(actualOldName)
+            let oldDir = profilesDir.appendingPathComponent(oldName)
             let newDir = profilesDir.appendingPathComponent(trimmed)
             try fm.moveItem(at: oldDir, to: newDir)
 
             do {
                 try updateState { state in
-                    for key in ["activeProfile", "incompleteSwitch"] where state[key] as? String == actualOldName {
+                    for key in ["activeProfile", "incompleteSwitch"] where state[key] as? String == oldName {
                         state[key] = trimmed
                     }
                     if var colors = state["colors"] as? [String: String],
-                       let hex = colors.removeValue(forKey: actualOldName) {
+                       let hex = colors.removeValue(forKey: oldName) {
                         colors[trimmed] = hex
                         state["colors"] = colors
                     }
-                    for key in ["usageDisabled", "order", "syncDisabled"] {
+                    for key in ["usageDisabled", "hidden", "order", "syncDisabled"] {
                         if let list = state[key] as? [String] {
-                            state[key] = list.map { $0 == actualOldName ? trimmed : $0 }
+                            state[key] = list.map { $0 == oldName ? trimmed : $0 }
                         }
                     }
                     if var overrides = state["syncDirOverrides"] as? [String: String],
-                       let path = overrides.removeValue(forKey: actualOldName) {
+                       let path = overrides.removeValue(forKey: oldName) {
                         overrides[trimmed] = relocatedOverridePath(path, from: oldDir, to: newDir)
                         state["syncDirOverrides"] = overrides
                     }
@@ -574,11 +653,8 @@ final class ProfileManager: @unchecked Sendable {
         return path
     }
 
-    /// Set of hex strings (uppercased) currently assigned to any account.
-    /// Used to auto-pick a fresh color when a new account is saved.
-    func assignedColorHexes() -> Set<String> {
-        let colors = readState()["colors"] as? [String: String] ?? [:]
-        return Set(colors.values.map { $0.uppercased() })
+    func profileColors() -> [String: String] {
+        readState()["colors"] as? [String: String] ?? [:]
     }
 
     // MARK: - Per-profile color
@@ -587,7 +663,7 @@ final class ProfileManager: @unchecked Sendable {
     /// or nil if unset. Used for the menu bar icon background so the active
     /// account is visually distinct at a glance.
     func profileColorHex(for profile: String) -> String? {
-        (readState()["colors"] as? [String: String])?[profile]
+        profileColors()[profile]
     }
 
     func setProfileColorHex(_ hex: String?, for profile: String) throws {
@@ -608,15 +684,15 @@ final class ProfileManager: @unchecked Sendable {
             // allowed. The live folder is in an unknown state, so a retry never
             // saves it back into any account.
             let incomplete = incompleteSwitchTarget()
-            let resolvedTarget = existingProfileName(matching: name)
-            if let incomplete, resolvedTarget != incomplete {
+            let exists = hasProfile(name)
+            if let incomplete, !exists || name != incomplete {
                 throw ProfileError.incompleteSwitch(incomplete)
             }
             let gatewayActive = activeGateway() != nil
-            guard let targetName = resolvedTarget else {
+            guard exists else {
                 throw ProfileError.profileNotFound(name)
             }
-            let target = profilesDir.appendingPathComponent(targetName)
+            let target = profilesDir.appendingPathComponent(name)
 
             try withClaudeQuit(progress) {
                 // Check after Claude quits, including any config.json flushed at shutdown.
@@ -638,18 +714,18 @@ final class ProfileManager: @unchecked Sendable {
                     try DesktopGatewayConfig.restoreOfficial(support: support)
                     try updateState { $0.removeValue(forKey: "activeGateway") }
                     try appendGatewayHistory(nil)
-                    if incomplete == nil && activeProfile() == targetName { return }
+                    if incomplete == nil && activeProfile() == name { return }
                 }
 
-                if incomplete == nil, !gatewayActive, let current = activeProfile(), current != targetName {
+                if incomplete == nil, !gatewayActive, let current = activeProfile(), current != name {
                     try saveOutgoing(current, progress: progress)
                 }
 
-                progress("正在恢复 \(targetName)…")
+                progress("正在恢复 \(name)…")
                 try restoreClaudeFolder(from: target) {
-                    try markSwitchIncomplete(to: targetName)
+                    try markSwitchIncomplete(to: name)
                 }
-                try setActiveProfile(targetName)
+                try setActiveProfile(name)
             }
         }
     }
@@ -686,11 +762,12 @@ final class ProfileManager: @unchecked Sendable {
     /// any failed step.
     private func runSwitchSync(_ progress: (String) -> Void) throws {
         lastSyncResult = nil
-        guard syncOnSwitch else { return }
+        let state = syncState()
+        guard state.onSwitch else { return }
         progress("正在同步对话列表…")
-        let sync = SyncEngine.run(manager: self)
+        let sync = SyncEngine.run(manager: self, state: state)
         lastSyncResult = sync
-        if !sync.ok && syncFailAbort {
+        if !sync.ok && state.failAbort {
             throw ProfileError.listSyncFailed(sync.output)
         }
     }
@@ -1029,7 +1106,7 @@ final class ProfileManager: @unchecked Sendable {
 
         return [
             "version": Self.manifestVersion,
-            "createdAt": ISO8601DateFormatter().string(from: Date()),
+            "createdAt": Date().ISO8601Format(),
             "entries": entries.sorted()
         ]
     }
@@ -1096,13 +1173,13 @@ final class ProfileManager: @unchecked Sendable {
     // MARK: - Backups
 
     /// List historical snapshots available for a profile, newest first.
-    func listBackups(for profile: String) -> [BackupInfo] {
-        guard let resolved = existingProfileName(matching: profile) else { return [] }
-        let profileDir = profilesDir.appendingPathComponent(resolved)
+    func listBackups(for profile: String) -> [String] {
+        guard hasProfile(profile) else { return [] }
+        let profileDir = profilesDir.appendingPathComponent(profile)
         guard let entries = try? fm.contentsOfDirectory(at: profileDir, includingPropertiesForKeys: nil)
         else { return [] }
 
-        return entries.compactMap { url -> (BackupInfo, Int)? in
+        return entries.compactMap { url -> (String, Date, Int)? in
             let name = url.lastPathComponent
             guard name.hasPrefix(Self.backupDirPrefix) else { return nil }
             let stamp = String(name.dropFirst(Self.backupDirPrefix.count))
@@ -1117,9 +1194,9 @@ final class ProfileManager: @unchecked Sendable {
                 guard rest.hasPrefix("-"), let n = Int(rest.dropFirst()) else { return nil }
                 suffix = n
             }
-            return (BackupInfo(directoryName: name, date: date), suffix)
+            return (name, date, suffix)
         }
-        .sorted { ($0.0.date, $0.1) > ($1.0.date, $1.1) }
+        .sorted { ($0.1, $0.2) > ($1.1, $1.2) }
         .map(\.0)
     }
 
@@ -1156,12 +1233,12 @@ final class ProfileManager: @unchecked Sendable {
 
     /// Keep the newest `backupRingSize` backups; delete older ones.
     private func pruneBackups(in profileDir: URL) {
-        for b in listBackups(for: profileDir.lastPathComponent).dropFirst(backupRingSize) {
-            let path = profileDir.appendingPathComponent(b.directoryName)
+        for backup in listBackups(for: profileDir.lastPathComponent).dropFirst(backupRingSize) {
+            let path = profileDir.appendingPathComponent(backup)
             do {
                 try fm.removeItem(at: path)
             } catch {
-                Self.log.error("pruning backup \(b.directoryName, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+                Self.log.error("pruning backup \(backup, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
             }
         }
     }
@@ -1199,7 +1276,7 @@ final class ProfileManager: @unchecked Sendable {
             throw ProfileError.invalidName("名字太长（最多 40 个字符）。")
         }
         if trimmed.lowercased() == SyncEngine.thirdPartyName.lowercased() {
-            throw ProfileError.invalidName("「\(SyncEngine.thirdPartyName)」是同步保留名，请换一个名字。")
+            throw ProfileError.invalidName("此名称已保留用于 Gateway 同步，请换一个名字。")
         }
     }
 }

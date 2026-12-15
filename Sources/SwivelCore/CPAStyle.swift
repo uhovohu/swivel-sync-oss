@@ -52,8 +52,6 @@ struct CPAStyle {
         let font = NSFont.systemFont(ofSize: pt(12), weight: .regular)
         return ceil(("00:00" as NSString).size(withAttributes: [.font: font]).width)
     }
-    var emptySpacing: CGFloat { pt(12) }
-    var emptyPadding: CGFloat { pt(24) }
     var screenReserve: CGFloat { pt(180) }
 
     var groupFont: Font { font(13, .bold) }

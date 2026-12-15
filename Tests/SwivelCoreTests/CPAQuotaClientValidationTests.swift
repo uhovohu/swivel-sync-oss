@@ -78,7 +78,7 @@ struct CPAQuotaClientValidationTests {
         #expect(work.authIndex == "idx-ocgo-2")
     }
 
-    @Test func genericQuotaParsesOpenCodeGoWindowsIncludingRateLimited() async throws {
+    @Test func openCodeGoPluginQuotaParsesWindowsIncludingRateLimited() async throws {
         let quota = try await client().fetchQuota(
             source: source("opencode-go"), secret: "fixture", file: account("opencode-go"))
         let formatter = ISO8601DateFormatter()
@@ -96,12 +96,12 @@ struct CPAQuotaClientValidationTests {
         ])
     }
 
-    @Test func genericQuota404DoesNotTripCPACircuitBreaker() async throws {
+    @Test func openCodeGoPluginQuota404DoesNotTripCPACircuitBreaker() async throws {
         let client = client()
         let source = source("fetch-404")
         do {
             _ = try await client.fetchQuota(source: source, secret: "fixture", file: account("opencode-go"))
-            Issue.record("A missing generic quota endpoint must fail the account query")
+            Issue.record("A missing OpenCode Go quota plugin must fail the account query")
         } catch {
             #expect(!CPAQuotaClient.isCPAFailure(error))
             #expect(error.localizedDescription == "暂不支持查询这类账号的额度")
@@ -111,11 +111,11 @@ struct CPAQuotaClientValidationTests {
     }
 
     @Test(arguments: ["401", "403", "connection"])
-    func genericQuotaAuthAndConnectionErrorsTripCPACircuitBreaker(_ error: String) async {
+    func openCodeGoPluginQuotaAuthAndConnectionErrorsTripCPACircuitBreaker(_ error: String) async {
         do {
             _ = try await client().fetchQuota(
                 source: source("fetch-\(error)"), secret: "fixture", file: account("opencode-go"))
-            Issue.record("The fixture must fail at the generic quota endpoint")
+            Issue.record("The fixture must fail at the OpenCode Go quota plugin")
         } catch {
             #expect(CPAQuotaClient.isCPAFailure(error))
         }
@@ -275,10 +275,10 @@ private final class CPAValidationURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         let isQuota = url.path.hasSuffix("/quota")
-        let isGenericQuota = url.path == "/v0/management/quota/fetch"
-        let isErrorEndpoint = url.path.hasSuffix("/auth-files")
+        let isGenericQuota = url.path == "/v8/management/plugins/cpa-opencode-go/quota"
+        let isErrorEndpoint = url.path == "/v8/management/credentials"
             || (host.hasPrefix("list-") && url.path.hasSuffix("/plugins"))
-            || (host.hasPrefix("quota-") && isQuota)
+            || (host.hasPrefix("quota-") && isQuota && !isGenericQuota)
             || (host.hasPrefix("fetch-") && isGenericQuota)
             || (host.hasPrefix("forward-") && url.path.hasSuffix("/api-call"))
         if isErrorEndpoint && host.contains("connection") {
@@ -316,7 +316,7 @@ private final class CPAValidationURLProtocol: URLProtocol, @unchecked Sendable {
             ]}
             """#
         } else if url.path.hasSuffix("/plugins") {
-            body = #"{"plugins":[{"id":"gemini","quota_provider":"gemini-web2api"}]}"#
+            body = #"{"plugins":[{"id":"gemini","quota_provider":"gemini-web2api"},{"id":"cpa-opencode-go","quota_provider":"opencode-go"}]}"#
         } else if host.hasPrefix("boolean-") {
             let value = host.contains("true") ? "true" : "false"
             body = """

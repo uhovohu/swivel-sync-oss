@@ -8,7 +8,7 @@ enum MenuBarIconStyle: String, CaseIterable {
     var displayName: String {
         switch self {
         case .sync: return "循环箭头"
-        case .anthropic: return "A\\"
+        case .anthropic: return "Anthropic"
         }
     }
 
@@ -33,8 +33,25 @@ enum StatusIconRenderer {
         }
     }
 
+    /// Template icon centered in a uniform 16×16 pt box so popup menu items align cleanly.
+    static func makeMenuIcon(style: MenuBarIconStyle) -> NSImage? {
+        guard let icon = makeTemplate(style: style) else { return nil }
+        let canvas = NSSize(width: 16, height: 16)
+        let framed = NSImage(size: canvas, flipped: false) { _ in
+            let origin = NSPoint(
+                x: ((canvas.width - icon.size.width) / 2).rounded(),
+                y: ((canvas.height - icon.size.height) / 2).rounded()
+            )
+            icon.draw(in: NSRect(origin: origin, size: icon.size))
+            return true
+        }
+        framed.isTemplate = true
+        framed.accessibilityDescription = style.displayName
+        return framed
+    }
+
     private static func bundledImage(_ resource: String, height: CGFloat) -> NSImage? {
-        guard let url = Bundle.main.url(forResource: resource, withExtension: "png"),
+        guard let url = Bundle.resourceURL(resource, ext: "png"),
               let src = NSImage(contentsOf: url) else { return nil }
         let width = (height * src.size.width / max(src.size.height, 1)).rounded()
         let img = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
@@ -44,5 +61,25 @@ enum StatusIconRenderer {
         img.isTemplate = true
         img.accessibilityDescription = "Swivel Sync"
         return img
+    }
+}
+
+extension Bundle {
+    static func resourceURL(_ name: String, ext: String) -> URL? {
+        if let url = Bundle.main.url(forResource: name, withExtension: ext) {
+            return url
+        }
+        #if DEBUG
+        // Preview builds run as a bare SPM executable outside a .app bundle.
+        let fallback = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/\(name).\(ext)")
+        if FileManager.default.fileExists(atPath: fallback.path) {
+            return fallback
+        }
+        #endif
+        return nil
     }
 }

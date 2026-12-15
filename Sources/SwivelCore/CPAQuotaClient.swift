@@ -36,8 +36,8 @@ enum APIKind: String, Codable, CaseIterable, Sendable {
         switch self {
         case .ollama: return "Ollama"
         case .deepseek: return "DeepSeek"
-        case .openAI: return "OpenAI 赠额"
-        case .claudeGrant: return "Claude 赠额"
+        case .openAI: return "OpenAI 赠金"
+        case .claudeGrant: return "Claude 赠金"
         case .gemini: return "Gemini"
         case .exa: return "Exa"
         case .parallel: return "Parallel"
@@ -160,6 +160,7 @@ struct CPAAccountQuota: Identifiable, Sendable {
     var id: String
     var kind: String
     var email: String
+    var displayName: String? = nil
     var plan: String? = nil
     var groups: [CPAQuotaGroup] = []
     /// Why the last query failed; the row keeps showing older data if any.
@@ -228,8 +229,8 @@ struct CPAQuotaData: Sendable {
 /// Queries subscription quota through a CPA's management API, and API
 /// balances from providers or CPA Key Billing.
 ///
-/// Subscription quota: `GET /v0/management/auth-files` lists the accounts;
-/// each account is then queried with `POST /v0/management/api-call`, which
+/// Subscription quota: `GET /v8/management/credentials` lists the accounts;
+/// each account is then queried with `POST /v8/management/requests/api-call`, which
 /// forwards one request to the provider with that account's own credential
 /// (the `$TOKEN$` placeholder is filled in by the CPA, so no account token
 /// ever reaches this app). Requests and parsing follow the CPA management
@@ -252,28 +253,28 @@ final class CPAQuotaClient: @unchecked Sendable {
 
     private func parseQuick(_ json: [String: Any]) throws -> CPAResult {
         guard let entries = json["accounts"] as? [[String: Any]],
-              let fetchedAt = date(json["fetched_at"]) else { throw QueryError.invalidResponse }
+              let fetchedAt = Self.date(json["fetched_at"]) else { throw QueryError.invalidResponse }
         let accounts = try entries.map { entry in
-            guard let id = string(entry["id"]), let email = entry["email"] as? String else {
+            guard let id = Self.string(entry["id"]), let email = entry["email"] as? String else {
                 throw QueryError.invalidResponse
             }
             var account = CPAAccountQuota(id: id, kind: "quick", email: email, fetchedAt: fetchedAt)
-            if let error = string(entry["error"]) {
+            if let error = Self.string(entry["error"]) {
                 account.error = error
                 return account
             }
-            guard let usage = dictionary(entry["usage"]),
-                  let session = dictionary(usage["session"]), let monthly = dictionary(usage["monthly"]) else {
+            guard let usage = Self.dictionary(entry["usage"]),
+                  let session = Self.dictionary(usage["session"]), let monthly = Self.dictionary(usage["monthly"]) else {
                 account.error = QueryError.invalidResponse.localizedDescription
                 return account
             }
-            let subscription = dictionary(usage["subscription"])
-            let plan = string(subscription?["subscription_type"])
+            let subscription = Self.dictionary(usage["subscription"])
+            let plan = Self.string(subscription?["subscription_type"])
             account.plan = plan == "QUICK_LITE_FREE_TRIAL" ? "Plus 试用" : plan
             account.groups = [CPAQuotaGroup(name: "", buckets: [
                 quickBucket("S", session), quickBucket("M", monthly)
             ])]
-            if let minutes = number(session["resume_in_minutes"]), minutes > 0 {
+            if let minutes = Self.number(session["resume_in_minutes"]), minutes > 0 {
                 account.cooldowns = [CPACooldown(model: "会话", until: fetchedAt.addingTimeInterval(minutes * 60))]
             }
             return account
@@ -282,17 +283,17 @@ final class CPAQuotaClient: @unchecked Sendable {
     }
 
     private func quickBucket(_ label: String, _ bucket: [String: Any]) -> CPAQuotaBucket {
-        let percent = number(bucket["percent"]) ?? {
-            guard let used = number(bucket["used"]), let limit = number(bucket["limit"]), limit > 0 else { return nil }
+        let percent = Self.number(bucket["percent"]) ?? {
+            guard let used = Self.number(bucket["used"]), let limit = Self.number(bucket["limit"]), limit > 0 else { return nil }
             return used / limit * 100
         }()
-        return CPAQuotaBucket(window: label, remainingFraction: percent.map { remaining(usedPercent: $0) },
-                              resetTime: date(bucket["resets_at"]))
+        return CPAQuotaBucket(window: label, remainingFraction: percent.map { Self.remaining(usedPercent: $0) },
+                              resetTime: Self.date(bucket["resets_at"]))
     }
 
     /// Enabled accounts, grouped by provider in display order.
     func authFiles(source: CPASource, secret: String) async throws -> [CPAAuthFile] {
-        let url = try endpoint(source.baseURL, path: "/v0/management/auth-files")
+        let url = try endpoint(source.baseURL, path: "/v8/management/credentials")
         let json = try await get(url, secret: secret, isCPA: true)
         return try parseAuthFiles(json)
     }
@@ -305,31 +306,31 @@ final class CPAQuotaClient: @unchecked Sendable {
             if file["disabled"] as? Bool == true { return nil }
             let scopes = [file, file["metadata"] as? [String: Any] ?? [:], file["attributes"] as? [String: Any] ?? [:]]
             // The CPA may supply decoded claims or a raw JWT.
-            let accountScopes = scopes + scopes.compactMap { claims($0["id_token"]) }
+            let accountScopes = scopes + scopes.compactMap { Self.claims($0["id_token"]) }
             func first(_ keys: [String], in sources: [[String: Any]]) -> String? {
                 for source in sources {
                     for key in keys {
-                        if let value = string(source[key]) { return value }
+                        if let value = Self.string(source[key]) { return value }
                     }
                 }
                 return nil
             }
-            let name = string(file["name"]) ?? string(file["id"]) ?? "account-\(index)"
-            let kind = (string(file["type"]) ?? string(file["provider"]) ?? "unknown").lowercased()
-            let email = string(file["email"]) ?? string(file["account"]) ?? string(file["label"]) ?? ""
+            let name = Self.string(file["name"]) ?? Self.string(file["id"]) ?? "account-\(index)"
+            let kind = (Self.string(file["type"]) ?? Self.string(file["provider"]) ?? "unknown").lowercased()
+            let email = Self.string(file["email"]) ?? Self.string(file["account"]) ?? Self.string(file["label"]) ?? ""
             return CPAAuthFile(
                 id: name, kind: kind, email: email,
-                authIndex: string(file["auth_index"]) ?? string(file["authIndex"]) ?? "",
+                authIndex: Self.string(file["auth_index"]) ?? Self.string(file["authIndex"]) ?? "",
                 planType: first(["plan_type", "planType"], in: accountScopes)?.lowercased(),
                 chatgptAccountID: first(["chatgpt_account_id", "chatgptAccountId"], in: accountScopes),
                 projectID: first(["project_id", "projectId"], in: scopes)
-                    ?? string((file["attributes"] as? [String: Any])?["gemini_virtual_project"]),
+                    ?? Self.string((file["attributes"] as? [String: Any])?["gemini_virtual_project"]),
                 xaiUserID: first(["sub", "subject", "user_id", "userId"], in: scopes),
                 cooldowns: (file["cooldowns"] as? [Any] ?? []).compactMap { raw in
                     guard let cooldown = raw as? [String: Any],
                           let model = cooldown["model_key"] as? String,
                           !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                          let until = date(cooldown["retry_at"]) else { return nil }
+                          let until = Self.date(cooldown["retry_at"]) else { return nil }
                     return CPACooldown(model: model, until: until)
                 })
         }.sorted { rank[$0.kind, default: 6] < rank[$1.kind, default: 6] }
@@ -340,10 +341,10 @@ final class CPAQuotaClient: @unchecked Sendable {
         guard !file.authIndex.isEmpty else { throw QueryError.invalidResponse }
         if file.kind == "gemini-web2api" || file.kind == "opencode-go" {
             do {
-                if file.kind == "opencode-go" {
-                    return try await genericQuota(source: source, secret: secret, file: file)
-                }
-                return try await pluginQuota(source: source, secret: secret, file: file)
+                var quota = try await pluginQuota(source: source, secret: secret, file: file)
+                // OpenCode Go's plugin returns no tier name.
+                if file.kind == "opencode-go" { quota.plan = quota.plan ?? "Go" }
+                return quota
             } catch QueryError.http(404, true) {
                 // Optional plugin / generic quota endpoints may be absent while the CPA's
                 // ordinary account forwarding remains fully functional.
@@ -366,17 +367,17 @@ final class CPAQuotaClient: @unchecked Sendable {
             case .ollama:
                 let json = try await get(URL(string: "https://ollama.com/api/balance")!, secret: secret)
                 guard let included = json["included"] as? [String: Any],
-                      let balance = number(included["balance_usd"]),
-                      let allowance = number(included["allowance_usd"]) else {
+                      let balance = Self.number(included["balance_usd"]),
+                      let allowance = Self.number(included["allowance_usd"]) else {
                     throw QueryError.invalidResponse
                 }
                 return APIBalance(balance: balance, allowance: allowance,
-                                  expiresAt: date((included["period"] as? [String: Any])?["until"]))
+                                  expiresAt: Self.date((included["period"] as? [String: Any])?["until"]))
             case .deepseek:
                 let json = try await get(URL(string: "https://api.deepseek.com/user/balance")!, secret: secret)
                 guard let infos = json["balance_infos"] as? [[String: Any]],
                       let cny = infos.first(where: { ($0["currency"] as? String) == "CNY" }),
-                      let balance = number(cny["total_balance"]) else {
+                      let balance = Self.number(cny["total_balance"]) else {
                     throw QueryError.invalidResponse
                 }
                 return APIBalance(balance: balance)
@@ -418,30 +419,26 @@ final class CPAQuotaClient: @unchecked Sendable {
     /// OpenCode Go: `usage.rolling/weekly/monthly`, each `{status, percent, resetsAt}`.
     /// `percent` is used%; `status` "rate-limited" marks that window as cooling down.
     private func opencodeBalance(secret: String) async throws -> APIBalance {
-        guard !secret.isEmpty else { throw QueryError.missingSecret }
-        var request = URLRequest(url: URL(string: "https://opencode.ai/inference/go/v1/usage")!, timeoutInterval: 20)
-        request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
-        request.setValue("SwivelSync", forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
         let json: [String: Any]
         do {
-            json = try await send(request, isCPA: false)
+            json = try await get(URL(string: "https://opencode.ai/inference/go/v1/usage")!, secret: secret,
+                                 extraHeaders: ["User-Agent": "SwivelSync"], checkError: false)
         } catch QueryError.http(401, false) {
-            throw QueryError.opencodeInvalidKey
+            throw QueryError.invalidKey
         } catch QueryError.http(403, false) {
             throw QueryError.opencodeNoEntitlement
         }
-        guard let usage = dictionary(json["usage"]) else { throw QueryError.invalidResponse }
+        guard let usage = Self.dictionary(json["usage"]) else { throw QueryError.invalidResponse }
         let labels = [("5h", "rolling"), ("7d", "weekly"), ("M", "monthly")]
         var windows: [CPAQuotaBucket] = []
         var cooldowns: [CPACooldown] = []
         for (label, key) in labels {
-            guard let window = dictionary(usage[key]), let percent = number(window["percent"]) else {
+            guard let window = Self.dictionary(usage[key]), let percent = Self.number(window["percent"]) else {
                 throw QueryError.invalidResponse
             }
-            let reset = date(window["resetsAt"])
-            windows.append(CPAQuotaBucket(window: label, remainingFraction: remaining(usedPercent: percent), resetTime: reset))
-            if string(window["status"]) == "rate-limited", let reset { cooldowns.append(CPACooldown(model: label, until: reset)) }
+            let reset = Self.date(window["resetsAt"])
+            windows.append(CPAQuotaBucket(window: label, remainingFraction: Self.remaining(usedPercent: percent), resetTime: reset))
+            if Self.string(window["status"]) == "rate-limited", let reset { cooldowns.append(CPACooldown(model: label, until: reset)) }
         }
         return APIBalance(plan: "Go", subscriptionWindows: windows, cooldowns: cooldowns)
     }
@@ -451,7 +448,7 @@ final class CPAQuotaClient: @unchecked Sendable {
         do {
             return try await get(URL(string: "https://api.deeprelay.ai/v1/billing/subscription")!, secret: secret)
         } catch QueryError.http(401, false) {
-            throw QueryError.deeprelayInvalidKey
+            throw QueryError.invalidKey
         }
     }
 
@@ -464,37 +461,11 @@ final class CPAQuotaClient: @unchecked Sendable {
         return try Self.parseDeepRelay(subscription: subscription, balance: balance)
     }
 
-    /// Parses the two provider responses without transport, for unit tests and cached data.
-    static func parseDeepRelay(subscriptionData: Data, balanceData: Data? = nil) throws -> APIBalance {
-        guard let subscription = (try? JSONSerialization.jsonObject(with: subscriptionData)) as? [String: Any] else {
-            throw QueryError.invalidResponse
-        }
-        let balance: [String: Any]?
-        if let balanceData {
-            balance = (try? JSONSerialization.jsonObject(with: balanceData)) as? [String: Any]
-        } else {
-            balance = nil
-        }
-        return try parseDeepRelay(subscription: subscription, balance: balance)
-    }
-
-    private static func parseDeepRelay(subscription: [String: Any], balance: [String: Any]?) throws -> APIBalance {
-        func number(_ value: Any?) -> Double? {
-            let result: Double?
-            if let value = value as? NSNumber {
-                guard CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
-                result = value.doubleValue
-            } else if let value = value as? String {
-                result = Double(value)
-            } else {
-                result = nil
-            }
-            return result.flatMap { $0.isFinite ? $0 : nil }
-        }
+    static func parseDeepRelay(subscription: [String: Any], balance: [String: Any]?) throws -> APIBalance {
         func ratio(usage: [String: Any], quota: [String: Any], usedKey: String, limitKey: String) throws -> Double? {
-            guard let limit = number(quota[limitKey]) else { throw QueryError.invalidResponse }
+            guard let limit = Self.number(quota[limitKey]) else { throw QueryError.invalidResponse }
             guard limit > 0 else { return nil }
-            guard let used = number(usage[usedKey]) else { throw QueryError.invalidResponse }
+            guard let used = Self.number(usage[usedKey]) else { throw QueryError.invalidResponse }
             return used / limit
         }
         func bucket(window: String, input: Double?, output: Double?, reset: Date?) -> CPAQuotaBucket? {
@@ -513,7 +484,7 @@ final class CPAQuotaClient: @unchecked Sendable {
                              usedKey: "weekly_weighted_input_tokens", limitKey: "weekly_input_tokens"),
             output: try ratio(usage: usage, quota: quota,
                               usedKey: "weekly_weighted_output_tokens", limitKey: "weekly_output_tokens"),
-            reset: (usage["week_resets_at"] as? String).flatMap { isoDate($0) })
+            reset: (usage["week_resets_at"] as? String).flatMap { ISO8601.parse($0) })
         let monthlyReset = (usage["period_end"] as? String) ?? (subscription["current_period_end"] as? String)
         let monthly = bucket(
             window: "monthly",
@@ -521,10 +492,10 @@ final class CPAQuotaClient: @unchecked Sendable {
                              usedKey: "weighted_input_tokens", limitKey: "input_tokens_monthly"),
             output: try ratio(usage: usage, quota: quota,
                               usedKey: "weighted_output_tokens", limitKey: "output_tokens_monthly"),
-            reset: monthlyReset.flatMap { isoDate($0) })
+            reset: monthlyReset.flatMap { ISO8601.parse($0) })
         let amount = balance.flatMap { json -> Double? in
-            if let dollars = number(json["balance_dollars"]) { return dollars }
-            return number(json["balance_cents"]).map { $0 / 100 }
+            if let dollars = Self.number(json["balance_dollars"]) { return dollars }
+            return Self.number(json["balance_cents"]).map { $0 / 100 }
         }
         let plan = ((subscription["plan"] as? [String: Any])?["name"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -557,13 +528,10 @@ final class CPAQuotaClient: @unchecked Sendable {
         }
         try? Self.writeParallelToken(refreshed, keepingRefreshFrom: token)
 
-        var balance = URLRequest(url: URL(string: "https://api.parallel.ai/account/service/v1/balance")!,
-                                  timeoutInterval: 20)
-        balance.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        balance.setValue("application/json", forHTTPHeaderField: "Accept")
-        let json = try await send(balance, isCPA: false)
-        guard let credit = number(json["credit_balance_cents"]),
-              let pending = number(json["pending_debit_balance_cents"]) else {
+        let json = try await get(URL(string: "https://api.parallel.ai/account/service/v1/balance")!,
+                                 secret: accessToken, checkError: false)
+        guard let credit = Self.number(json["credit_balance_cents"]),
+              let pending = Self.number(json["pending_debit_balance_cents"]) else {
             throw QueryError.invalidResponse
         }
         return APIBalance(balance: (credit - pending) / 100, expiresAt: source.expiryEnd)
@@ -581,13 +549,13 @@ final class CPAQuotaClient: @unchecked Sendable {
             fields: [("client_id", clientID), ("scope", "balance:read usage:read")])
         let (codeStatus, codeBody) = try await postForm(codeRequest)
         guard (200...299).contains(codeStatus) else { throw QueryError.http(codeStatus, false) }
-        guard let deviceCode = string(codeBody["device_code"]),
-              let verificationURI = string(codeBody["verification_uri"]),
-              let expires = number(codeBody["expires_in"]), expires > 0 else {
+        guard let deviceCode = Self.string(codeBody["device_code"]),
+              let verificationURI = Self.string(codeBody["verification_uri"]),
+              let expires = Self.number(codeBody["expires_in"]), expires > 0 else {
             throw QueryError.invalidResponse
         }
-        let verificationComplete = string(codeBody["verification_uri_complete"])
-        let interval = max(1, Int(number(codeBody["interval"]) ?? 5))
+        let verificationComplete = Self.string(codeBody["verification_uri_complete"])
+        let interval = max(1, Int(Self.number(codeBody["interval"]) ?? 5))
 
         guard let openURL = URL(string: verificationComplete ?? verificationURI) else {
             throw QueryError.invalidURL
@@ -611,13 +579,13 @@ final class CPAQuotaClient: @unchecked Sendable {
 
             let (status, body) = try await postForm(poll)
             if (200...299).contains(status) {
-                guard string(body["access_token"]) != nil, string(body["refresh_token"]) != nil else {
+                guard Self.string(body["access_token"]) != nil, Self.string(body["refresh_token"]) != nil else {
                     throw QueryError.invalidResponse
                 }
                 try Self.writeParallelToken(body, keepingRefreshFrom: [:])
                 return
             }
-            switch string(body["error"]) {
+            switch Self.string(body["error"]) {
             case "authorization_pending":
                 break
             case "slow_down":
@@ -725,11 +693,11 @@ final class CPAQuotaClient: @unchecked Sendable {
         if let account = file.chatgptAccountID { header["Chatgpt-Account-Id"] = account }
         let json = try await call("GET", "https://chatgpt.com/backend-api/wham/usage", header)
 
-        let rate = dictionary(json["rate_limit"] ?? json["rateLimit"])
-        let windows = [dictionary(rate?["primary_window"] ?? rate?["primaryWindow"]),
-                       dictionary(rate?["secondary_window"] ?? rate?["secondaryWindow"])]
+        let rate = Self.dictionary(json["rate_limit"] ?? json["rateLimit"])
+        let windows = [Self.dictionary(rate?["primary_window"] ?? rate?["primaryWindow"]),
+                       Self.dictionary(rate?["secondary_window"] ?? rate?["secondaryWindow"])]
         func seconds(_ window: [String: Any]?) -> Double? {
-            number(window?["limit_window_seconds"] ?? window?["limitWindowSeconds"])
+            Self.number(window?["limit_window_seconds"] ?? window?["limitWindowSeconds"])
         }
         func isMonthly(_ window: [String: Any]?) -> Bool {
             guard let value = seconds(window) else { return false }
@@ -749,12 +717,12 @@ final class CPAQuotaClient: @unchecked Sendable {
         let limitReached = (rate?["limit_reached"] ?? rate?["limitReached"]) as? Bool == true
             || rate?["allowed"] as? Bool == false
         func bucket(_ name: String, _ window: [String: Any]) -> CPAQuotaBucket {
-            let reset = date(window["reset_at"] ?? window["resetAt"])
-                ?? number(window["reset_after_seconds"] ?? window["resetAfterSeconds"])
+            let reset = Self.date(window["reset_at"] ?? window["resetAt"])
+                ?? Self.number(window["reset_after_seconds"] ?? window["resetAfterSeconds"])
                     .map { Date().addingTimeInterval($0) }
-            let used = number(window["used_percent"] ?? window["usedPercent"])
+            let used = Self.number(window["used_percent"] ?? window["usedPercent"])
                 ?? (limitReached && reset != nil ? 100 : nil)
-            return CPAQuotaBucket(window: name, remainingFraction: used.map { remaining(usedPercent: $0) },
+            return CPAQuotaBucket(window: name, remainingFraction: used.map { Self.remaining(usedPercent: $0) },
                                   resetTime: reset)
         }
         var buckets: [CPAQuotaBucket] = []
@@ -764,11 +732,11 @@ final class CPAQuotaClient: @unchecked Sendable {
         }
         guard !buckets.isEmpty else { throw QueryError.invalidResponse }
 
-        let credits = dictionary(json["rate_limit_reset_credits"] ?? json["rateLimitResetCredits"])
+        let credits = Self.dictionary(json["rate_limit_reset_credits"] ?? json["rateLimitResetCredits"])
         return CPAQuotaData(
-            plan: string(json["plan_type"] ?? json["planType"])?.lowercased() ?? file.planType,
+            plan: Self.string(json["plan_type"] ?? json["planType"])?.lowercased() ?? file.planType,
             groups: [CPAQuotaGroup(name: "Codex", buckets: buckets)],
-            resetCredits: number(credits?["available_count"] ?? credits?["availableCount"]).map { Int($0) })
+            resetCredits: Self.number(credits?["available_count"] ?? credits?["availableCount"]).map { Int($0) })
     }
 
     /// Claude: 5h, 7d and the weekly Fable cap; the plan comes from the profile.
@@ -785,27 +753,27 @@ final class CPAQuotaClient: @unchecked Sendable {
         let profile = await profileReply
 
         func window(_ name: String, _ value: Any?) -> CPAQuotaBucket? {
-            guard let value = dictionary(value), let used = number(value["utilization"]) else { return nil }
-            return CPAQuotaBucket(window: name, remainingFraction: remaining(usedPercent: used),
-                                  resetTime: date(value["resets_at"]))
+            guard let value = Self.dictionary(value), let used = Self.number(value["utilization"]) else { return nil }
+            return CPAQuotaBucket(window: name, remainingFraction: Self.remaining(usedPercent: used),
+                                  resetTime: Self.date(value["resets_at"]))
         }
         var buckets = [window("five_hour", json["five_hour"]), window("seven_day", json["seven_day"])]
             .compactMap { $0 }
         // The weekly Fable cap is the `weekly_scoped` entry of `limits` whose
         // model is Fable; older payloads carried it as `iguana_necktie`.
         let fableLimits = (json["limits"] as? [[String: Any]] ?? []).filter { limit in
-            let model = dictionary(dictionary(limit["scope"])?["model"])
-            let name = string(model?["display_name"])?.lowercased() ?? ""
-            return string(limit["kind"])?.lowercased() == "weekly_scoped"
-                && (name == "fable" || name == "fable 5") && number(limit["percent"]) != nil
+            let model = Self.dictionary(Self.dictionary(limit["scope"])?["model"])
+            let name = Self.string(model?["display_name"])?.lowercased() ?? ""
+            return Self.string(limit["kind"])?.lowercased() == "weekly_scoped"
+                && (name == "fable" || name == "fable 5") && Self.number(limit["percent"]) != nil
         }
         if let limit = fableLimits.first(where: { $0["is_active"] as? Bool == true }) ?? fableLimits.first,
-           let used = number(limit["percent"]) {
+           let used = Self.number(limit["percent"]) {
             buckets.append(CPAQuotaBucket(window: "seven_day_fable",
-                                          remainingFraction: remaining(usedPercent: used),
-                                          resetTime: date(limit["resets_at"])))
-        } else if let legacy = dictionary(json["iguana_necktie"]), number(legacy["limit_dollars"]) == nil,
-                  number(legacy["used_dollars"]) == nil, number(legacy["remaining_dollars"]) == nil,
+                                          remainingFraction: Self.remaining(usedPercent: used),
+                                          resetTime: Self.date(limit["resets_at"])))
+        } else if let legacy = Self.dictionary(json["iguana_necktie"]), Self.number(legacy["limit_dollars"]) == nil,
+                  Self.number(legacy["used_dollars"]) == nil, Self.number(legacy["remaining_dollars"]) == nil,
                   let fable = window("seven_day_fable", legacy) {
             buckets.append(fable)
         }
@@ -815,12 +783,12 @@ final class CPAQuotaClient: @unchecked Sendable {
     }
 
     private func claudePlan(_ profile: [String: Any]) -> String? {
-        let organization = dictionary(profile["organization"])
-        let account = dictionary(profile["account"])
-        if string(organization?["organization_type"])?.lowercased() == "claude_team",
-           string(organization?["subscription_status"])?.lowercased() == "active" { return "Team" }
+        let organization = Self.dictionary(profile["organization"])
+        let account = Self.dictionary(profile["account"])
+        if Self.string(organization?["organization_type"])?.lowercased() == "claude_team",
+           Self.string(organization?["subscription_status"])?.lowercased() == "active" { return "Team" }
         // Only the rate-limit tier tells Max 5x from Max 20x.
-        let tier = string(organization?["rate_limit_tier"] ?? organization?["rateLimitTier"])?.lowercased() ?? ""
+        let tier = Self.string(organization?["rate_limit_tier"] ?? organization?["rateLimitTier"])?.lowercased() ?? ""
         if tier.hasSuffix("claude_max_20x") { return "Max 20x" }
         if tier.hasSuffix("claude_max_5x") { return "Max 5x" }
         let isMax = account?["has_claude_max"] as? Bool
@@ -856,26 +824,10 @@ final class CPAQuotaClient: @unchecked Sendable {
                 continue
             }
             // Some replies wrap the summary in `body`.
-            let summary = json["groups"] == nil ? (dictionary(json["body"]) ?? json) : json
+            let summary = json["groups"] == nil ? (Self.dictionary(json["body"]) ?? json) : json
             guard let rawGroups = summary["groups"] as? [[String: Any]] else { continue }
             answered = true
-            for (groupIndex, rawGroup) in rawGroups.enumerated() {
-                let name = string(rawGroup["displayName"] ?? rawGroup["display_name"]) ?? "Quota Group \(groupIndex + 1)"
-                for (bucketIndex, raw) in (rawGroup["buckets"] as? [[String: Any]] ?? []).enumerated() {
-                    guard let fraction = fraction(raw["remainingFraction"] ?? raw["remaining_fraction"]) else { continue }
-                    let rawWindow = string(raw["window"])
-                    let id = string(raw["bucketId"] ?? raw["bucket_id"])
-                        ?? "\(name)-\(rawWindow ?? "bucket")-\(bucketIndex + 1)"
-                    guard seen[name, default: []].insert(id.lowercased()).inserted else { continue }
-                    let bucket = CPAQuotaBucket(window: antigravityWindow(rawWindow), remainingFraction: fraction,
-                                                resetTime: date(raw["resetTime"] ?? raw["reset_time"]))
-                    if let index = groups.firstIndex(where: { $0.name == name }) {
-                        groups[index].buckets.append(bucket)
-                    } else {
-                        groups.append(CPAQuotaGroup(name: name, buckets: [bucket]))
-                    }
-                }
-            }
+            appendAntigravityGroups(rawGroups, to: &groups, seen: &seen)
             // The daily hosts can answer with a Claude/GPT-only summary; keep
             // asking until a Gemini pool shows up.
             if seen.values.contains(where: { ids in ids.contains { $0.hasPrefix("gemini-") } }) { break }
@@ -885,12 +837,57 @@ final class CPAQuotaClient: @unchecked Sendable {
         return CPAQuotaData(plan: file.planType, groups: groups)
     }
 
-    private func antigravityWindow(_ raw: String?) -> String {
-        switch raw?.lowercased() {
-        case "5h", "five-hour", "five_hour": return "five_hour"
-        case "weekly", "week": return "weekly"
-        default: return raw ?? ""
+    func parseAgyUsage(_ output: Data) throws -> CPAQuotaData {
+        let json: Any
+        do { json = try JSONSerialization.jsonObject(with: output) }
+        catch { throw AgyUsageError("JSON 解析失败：\(error.localizedDescription)") }
+        guard let result = json as? [String: Any] else { throw AgyUsageError("JSON 顶层不是对象") }
+        guard result["status"] as? String == "SUCCESS" else {
+            let status = Self.string(result["status"]) ?? "缺少 status"
+            let reason = Self.string(result["error"]) ?? Self.string(result["response"]) ?? Self.string(result["message"])
+            throw AgyUsageError(status + (reason.map { "：" + $0 } ?? ""))
         }
+        let command = result["command"] as? [String: Any]
+        let data = command?["data"] as? [String: Any]
+        var groups: [CPAQuotaGroup] = []
+        var seen: [String: Set<String>] = [:]
+        appendAntigravityGroups(data?["groups"] as? [[String: Any]] ?? [], to: &groups, seen: &seen, agy: true)
+        guard !groups.isEmpty else { throw AgyUsageError("未返回有效的额度分组") }
+        return CPAQuotaData(plan: nil, groups: groups)
+    }
+
+    private func appendAntigravityGroups(_ rawGroups: [[String: Any]], to groups: inout [CPAQuotaGroup],
+                                         seen: inout [String: Set<String>], agy: Bool = false) {
+        for (groupIndex, rawGroup) in rawGroups.enumerated() {
+            let label = agy ? rawGroup["name"] : (rawGroup["displayName"] ?? rawGroup["display_name"])
+            let name = Self.string(label) ?? "Quota Group \(groupIndex + 1)"
+            for (bucketIndex, raw) in (rawGroup["buckets"] as? [[String: Any]] ?? []).enumerated() {
+                guard let bucket = Self.quotaBucket(raw, antigravity: true) else { continue }
+                let rawWindow = Self.string(raw["window"])
+                let id = Self.string(agy ? raw["id"] : (raw["bucketId"] ?? raw["bucket_id"]))
+                    ?? "\(name)-\(rawWindow ?? "bucket")-\(bucketIndex + 1)"
+                guard seen[name, default: []].insert(id.lowercased()).inserted else { continue }
+                if let index = groups.firstIndex(where: { $0.name == name }) {
+                    groups[index].buckets.append(bucket)
+                } else {
+                    groups.append(CPAQuotaGroup(name: name, buckets: [bucket]))
+                }
+            }
+        }
+    }
+
+    private static func quotaBucket(_ raw: [String: Any], antigravity: Bool = false) -> CPAQuotaBucket? {
+        guard let value = Self.fraction(raw["remainingFraction"] ?? raw["remaining_fraction"]) else { return nil }
+        let label = Self.string(raw["window"]) ?? ""
+        let window: String
+        switch (antigravity, label.lowercased()) {
+        case (_, "weekly"), (_, "week"): window = "weekly"
+        case (true, "5h"), (true, "five-hour"), (true, "five_hour"),
+             (false, "current"), (false, "rolling"): window = "five_hour"
+        case (false, "monthly"), (false, "month"): window = "monthly"
+        default: window = antigravity ? label : label.lowercased()
+        }
+        return CPAQuotaBucket(window: window, remainingFraction: value, resetTime: Self.date(raw["resetTime"] ?? raw["reset_time"]))
     }
 
     /// xAI: this week's credit usage. No usage and no period = not used yet
@@ -903,12 +900,12 @@ final class CPAQuotaClient: @unchecked Sendable {
                       "user-agent": "grok-pager/1.0.70 grok-shell/1.0.70 (macos; aarch64)"]
         if let user = file.xaiUserID { header["x-userid"] = user }
         let json = try await call("GET", "https://cli-chat-proxy.grok.com/v1/billing?format=credits", header)
-        guard let config = dictionary(json["config"]) else { throw QueryError.invalidResponse }
-        let period = dictionary(config["currentPeriod"] ?? config["current_period"])
-        let reset = date(period?["end"]) ?? date(config["billingPeriodEnd"] ?? config["billing_period_end"])
+        guard let config = Self.dictionary(json["config"]) else { throw QueryError.invalidResponse }
+        let period = Self.dictionary(config["currentPeriod"] ?? config["current_period"])
+        let reset = Self.date(period?["end"]) ?? Self.date(config["billingPeriodEnd"] ?? config["billing_period_end"])
         var buckets: [CPAQuotaBucket] = []
-        if let used = number(config["creditUsagePercent"] ?? config["credit_usage_percent"]) {
-            buckets.append(CPAQuotaBucket(window: "weekly", remainingFraction: remaining(usedPercent: used),
+        if let used = Self.number(config["creditUsagePercent"] ?? config["credit_usage_percent"]) {
+            buckets.append(CPAQuotaBucket(window: "weekly", remainingFraction: Self.remaining(usedPercent: used),
                                           resetTime: reset))
         }
         // Per-product usage (grokbuild, grokchat, ...) draws on these same
@@ -916,59 +913,37 @@ final class CPAQuotaClient: @unchecked Sendable {
         return CPAQuotaData(groups: buckets.isEmpty ? [] : [CPAQuotaGroup(name: "xAI", buckets: buckets)])
     }
 
-    /// An account whose quota a CPA plugin provides (Gemini Web): the CPA
+    /// An account whose quota a CPA plugin provides (Gemini Web, OpenCode Go): the CPA
     /// hands the request to that plugin, as the management page's 刷新额度
-    /// does — `POST /v0/management/plugins/<id>/quota` with the account's
+    /// does — `POST /v8/management/plugins/<id>/quota` with the account's
     /// `auth_index`. The plugin is the one whose `quota_provider` is the
-    /// account's type. Its "current" window is five hours long.
+    /// account's type. Gemini Web's "current" window is five hours long.
     private func pluginQuota(source: CPASource, secret: String, file: CPAAuthFile) async throws -> CPAQuotaData {
-        let list = try await get(try endpoint(source.baseURL, path: "/v0/management/plugins"),
+        let list = try await get(try endpoint(source.baseURL, path: "/v8/management/plugins"),
                                  secret: secret, isCPA: true)
         let plugins = list["plugins"] as? [[String: Any]] ?? []
         guard let id = plugins.first(where: {
-            string($0["quota_provider"])?.lowercased() == file.kind
-        }).flatMap({ string($0["id"]) }) else { throw QueryError.unsupportedKind }
-        let path = "/v0/management/plugins/" + (id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id) + "/quota"
+            Self.string($0["quota_provider"])?.lowercased() == file.kind
+        }).flatMap({ Self.string($0["id"]) }) else { throw QueryError.unsupportedKind }
+        let path = "/v8/management/plugins/" + (id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id) + "/quota"
         let json = try await postCPA(source, secret: secret, path: path, payload: ["auth_index": file.authIndex])
         return try parseNormalizedQuota(json)
     }
 
-    /// An account whose quota uses CPA's generic quota endpoint (OpenCode Go):
-    /// `POST /v0/management/quota/fetch` with the account's `auth_index`.
-    private func genericQuota(source: CPASource, secret: String, file: CPAAuthFile) async throws -> CPAQuotaData {
-        let json = try await postCPA(source, secret: secret, path: "/v0/management/quota/fetch",
-                                     payload: ["auth_index": file.authIndex])
-        var quota = try parseNormalizedQuota(json)
-        // OpenCode Go's usage endpoint returns no tier name.
-        quota.plan = quota.plan ?? "Go"
-        return quota
-    }
-
-    /// Parses normalized CPA plugin/generic quota responses (`groups[].buckets[]`).
+    /// Parses normalized CPA plugin quota responses (`groups[].buckets[]`).
     private func parseNormalizedQuota(_ json: [String: Any]) throws -> CPAQuotaData {
         var groups: [CPAQuotaGroup] = []
         for (index, rawGroup) in (json["groups"] as? [[String: Any]] ?? []).enumerated() {
-            let name = string(rawGroup["displayName"] ?? rawGroup["display_name"]) ?? "Quota Group \(index + 1)"
-            let buckets: [CPAQuotaBucket] = (rawGroup["buckets"] as? [[String: Any]] ?? []).compactMap { raw in
-                guard let fraction = fraction(raw["remainingFraction"] ?? raw["remaining_fraction"]) else { return nil }
-                let window: String
-                switch string(raw["window"])?.lowercased() {
-                case "current", "rolling": window = "five_hour"
-                case "weekly", "week": window = "weekly"
-                case "monthly", "month": window = "monthly"
-                case let other: window = other ?? ""
-                }
-                return CPAQuotaBucket(window: window, remainingFraction: fraction,
-                                      resetTime: date(raw["resetTime"] ?? raw["reset_time"]))
-            }
+            let name = Self.string(rawGroup["displayName"] ?? rawGroup["display_name"]) ?? "Quota Group \(index + 1)"
+            let buckets = (rawGroup["buckets"] as? [[String: Any]] ?? []).compactMap { Self.quotaBucket($0) }
             if !buckets.isEmpty { groups.append(CPAQuotaGroup(name: name, buckets: buckets)) }
         }
         guard !groups.isEmpty else { throw QueryError.invalidResponse }
-        let subscription = dictionary(json["subscription"])
-        return CPAQuotaData(plan: subscription.flatMap { string($0["tierName"] ?? $0["tier_name"]) }, groups: groups)
+        let subscription = Self.dictionary(json["subscription"])
+        return CPAQuotaData(plan: subscription.flatMap { Self.string($0["tierName"] ?? $0["tier_name"]) }, groups: groups)
     }
 
-    /// `POST /v0/management/api-call`: the CPA sends one request to `url`
+    /// `POST /v8/management/requests/api-call`: the CPA sends one request to `url`
     /// with the account's credential in place of `$TOKEN$` and returns
     /// `{status_code, header, body}`; `body` is usually JSON kept as a string.
     fileprivate func apiCall(source: CPASource, secret: String, authIndex: String, method: String,
@@ -978,11 +953,11 @@ final class CPAQuotaClient: @unchecked Sendable {
         if let data { payload["data"] = data }
         let reply: [String: Any]
         do {
-            reply = try await postCPA(source, secret: secret, path: "/v0/management/api-call", payload: payload)
+            reply = try await postCPA(source, secret: secret, path: "/v8/management/requests/api-call", payload: payload)
         } catch QueryError.http(404, true) {
             throw QueryError.unsupported
         }
-        guard let status = number(reply["status_code"] ?? reply["statusCode"]).map({ Int($0) }) else {
+        guard let status = Self.number(reply["status_code"] ?? reply["statusCode"]).map({ Int($0) }) else {
             throw QueryError.invalidResponse
         }
         guard (200...299).contains(status) else { throw QueryError.upstream(status) }
@@ -1064,7 +1039,7 @@ final class CPAQuotaClient: @unchecked Sendable {
                 }
             }
             if json["has_more"] as? Bool == true {
-                guard let next = string(json["next_page"]), visitedPages.insert(next).inserted else {
+                guard let next = Self.string(json["next_page"]), visitedPages.insert(next).inserted else {
                     throw QueryError.invalidResponse
                 }
                 page = next
@@ -1091,10 +1066,8 @@ final class CPAQuotaClient: @unchecked Sendable {
             return try await get(try endpoint("https://api.openai.com", path: "/v1/organization/costs", items: items),
                                  secret: secret)
         }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        var items = [URLQueryItem(name: "starting_at", value: formatter.string(from: start)),
-                     URLQueryItem(name: "ending_at", value: formatter.string(from: end)),
+        var items = [URLQueryItem(name: "starting_at", value: start.ISO8601Format()),
+                     URLQueryItem(name: "ending_at", value: end.ISO8601Format()),
                      URLQueryItem(name: "bucket_width", value: "1d"),
                      URLQueryItem(name: "limit", value: "31")]
         if let page { items.append(URLQueryItem(name: "page", value: page)) }
@@ -1116,11 +1089,11 @@ final class CPAQuotaClient: @unchecked Sendable {
         if let from { items.append(URLQueryItem(name: "from", value: from)) }
         let url = try endpoint(source.baseURL, path: Self.billingEventsPath, items: items)
         let options = try await get(url, secret: secret, isCPA: true)
-        guard let credentials = dictionary(options["filter_options"])?["credential_options"] as? [[String: Any]] else {
+        guard let credentials = Self.dictionary(options["filter_options"])?["credential_options"] as? [[String: Any]] else {
             throw QueryError.invalidResponse
         }
         return credentials.compactMap { credential in
-            guard let value = string(credential["value"]), let label = string(credential["label"]) else { return nil }
+            guard let value = Self.string(credential["value"]), let label = Self.string(credential["label"]) else { return nil }
             return CPABillingCredential(value: value, label: label)
         }
     }
@@ -1128,7 +1101,7 @@ final class CPAQuotaClient: @unchecked Sendable {
     private func cpaCost(_ sources: [(source: CPASource, secret: String)], refs: [CPABillingRef],
                          start: Date, end: Date) async throws -> Double {
         var groupedRefs = Dictionary(grouping: refs, by: \.cpa)
-        let from = ISO8601DateFormatter().string(from: start)
+        let from = start.ISO8601Format()
         var failure: Error = QueryError.missingCPA
         var spent: Double?
         for (source, secret) in sources {
@@ -1172,7 +1145,7 @@ final class CPAQuotaClient: @unchecked Sendable {
             guard let entries = json["entries"] as? [[String: Any]], let total = json["total"] as? Int else {
                 throw QueryError.invalidResponse
             }
-            return (entries, total, string(json["next_cursor"]))
+            return (entries, total, Self.string(json["next_cursor"]))
         }
 
         var limit = 1000
@@ -1207,9 +1180,9 @@ final class CPAQuotaClient: @unchecked Sendable {
         for entry in entries {
             guard let failed = entry["failed"] as? Bool else { throw QueryError.invalidResponse }
             if failed { continue }
-            guard let at = date(entry["at"]) else { throw QueryError.invalidResponse }
+            guard let at = Self.date(entry["at"]) else { throw QueryError.invalidResponse }
             if at >= start && at <= end {
-                guard let amount = number(dictionary(entry["cost"])?["total"]) else { throw QueryError.invalidResponse }
+                guard let amount = Self.number(Self.dictionary(entry["cost"])?["total"]) else { throw QueryError.invalidResponse }
                 spent += amount
             }
         }
@@ -1220,8 +1193,8 @@ final class CPAQuotaClient: @unchecked Sendable {
     /// Dollars in one cost-report result. OpenAI gives `amount.value` in
     /// dollars; Claude gives `amount` as a decimal string in cents.
     private func cost(kind: APIKind, _ result: [String: Any]) -> Double {
-        if kind == .openAI { return number((result["amount"] as? [String: Any])?["value"]) ?? 0 }
-        return (number(result["amount"]) ?? 0) / 100
+        if kind == .openAI { return Self.number((result["amount"] as? [String: Any])?["value"]) ?? 0 }
+        return (Self.number(result["amount"]) ?? 0) / 100
     }
 
     private func endpoint(_ base: String, path: String, items: [URLQueryItem] = []) throws -> URL {
@@ -1236,14 +1209,16 @@ final class CPAQuotaClient: @unchecked Sendable {
         return url
     }
 
-    private func get(_ url: URL, secret: String, isCPA: Bool = false) async throws -> [String: Any] {
+    private func get(_ url: URL, secret: String, isCPA: Bool = false, extraHeaders: [String: String] = [:],
+                     checkError: Bool = true) async throws -> [String: Any] {
         guard !secret.isEmpty else { throw QueryError.missingSecret }
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
         if isCPA { request.setValue("curl/8", forHTTPHeaderField: "User-Agent") }
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        for (name, value) in extraHeaders { request.setValue(value, forHTTPHeaderField: name) }
         let json = try await send(request, isCPA: isCPA)
-        if let error = json["error"], !(error is NSNull) { throw QueryError.invalidResponse }
+        if checkError, let error = json["error"], !(error is NSNull) { throw QueryError.invalidResponse }
         return json
     }
 
@@ -1252,12 +1227,15 @@ final class CPAQuotaClient: @unchecked Sendable {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = Data(Self.formEncoded(fields).utf8)
+        return request
+    }
+
+    static func formEncoded(_ fields: [(String, String)]) -> String {
         var components = URLComponents()
         components.queryItems = fields.map { URLQueryItem(name: $0.0, value: $0.1) }
         // Form decoders interpret a literal plus as a space.
-        let encoded = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") ?? ""
-        request.httpBody = Data(encoded.utf8)
-        return request
+        return components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B") ?? ""
     }
 
     /// The device flow reads the JSON error even on HTTP 400.
@@ -1294,21 +1272,21 @@ final class CPAQuotaClient: @unchecked Sendable {
         return json
     }
 
-    private func dictionary(_ value: Any?) -> [String: Any]? { value as? [String: Any] }
+    private static func dictionary(_ value: Any?) -> [String: Any]? { value as? [String: Any] }
 
     /// "Used %" (0–100) as the remaining fraction the records keep.
-    private func remaining(usedPercent: Double) -> Double { min(1, max(0, 1 - usedPercent / 100)) }
+    private static func remaining(usedPercent: Double) -> Double { min(1, max(0, 1 - usedPercent / 100)) }
 
     /// A 0–1 fraction given as a number or as "42%".
-    private func fraction(_ value: Any?) -> Double? {
-        if let value = number(value) { return min(1, max(0, value)) }
+    private static func fraction(_ value: Any?) -> Double? {
+        if let value = Self.number(value) { return min(1, max(0, value)) }
         guard let text = (value as? String)?.trimmingCharacters(in: .whitespaces), text.hasSuffix("%"),
               let percent = Double(text.dropLast()) else { return nil }
         return min(1, max(0, percent / 100))
     }
 
     /// Claims of an id token: an already-decoded object, or a JWT's payload.
-    private func claims(_ value: Any?) -> [String: Any]? {
+    private static func claims(_ value: Any?) -> [String: Any]? {
         if let value = value as? [String: Any] { return value }
         guard let parts = (value as? String)?.split(separator: "."), parts.count >= 2 else { return nil }
         var base64 = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
@@ -1317,7 +1295,7 @@ final class CPAQuotaClient: @unchecked Sendable {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
-    private func number(_ value: Any?) -> Double? {
+    static func number(_ value: Any?) -> Double? {
         let result: Double?
         if let value = value as? NSNumber {
             guard CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
@@ -1327,7 +1305,7 @@ final class CPAQuotaClient: @unchecked Sendable {
         return result.flatMap { $0.isFinite ? $0 : nil }
     }
 
-    private func string(_ value: Any?) -> String? {
+    private static func string(_ value: Any?) -> String? {
         if let value = value as? String { return value.isEmpty ? nil : value }
         if let value = value as? NSNumber {
             guard CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
@@ -1336,12 +1314,12 @@ final class CPAQuotaClient: @unchecked Sendable {
         return nil
     }
 
-    private func date(_ value: Any?) -> Date? {
-        if let epoch = number(value) {
+    private static func date(_ value: Any?) -> Date? {
+        if let epoch = Self.number(value) {
             return Date(timeIntervalSince1970: epoch > 1_000_000_000_000 ? epoch / 1000 : epoch)
         }
         guard let string = value as? String else { return nil }
-        return Self.isoDate(string)
+        return ISO8601.parse(string)
     }
 
     // MARK: - Exa local ledger and Parallel OAuth files
@@ -1350,15 +1328,15 @@ final class CPAQuotaClient: @unchecked Sendable {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/search/exa-spend.jsonl")
     }
 
-    static var parallelConfigDirectory: URL {
+    private static var parallelConfigDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/parallel")
     }
 
-    static var parallelClientIDFile: URL {
+    private static var parallelClientIDFile: URL {
         parallelConfigDirectory.appendingPathComponent("oauth-client-id")
     }
 
-    static var parallelTokenFile: URL {
+    private static var parallelTokenFile: URL {
         parallelConfigDirectory.appendingPathComponent("oauth-token.json")
     }
 
@@ -1369,7 +1347,7 @@ final class CPAQuotaClient: @unchecked Sendable {
         return text.split(separator: "\n").compactMap { line in
             guard let object = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
                   let rawDate = object["ts"] as? String,
-                  let date = isoDate(rawDate),
+                  let date = ISO8601.parse(rawDate),
                   let cost = (object["cost"] as? NSNumber)?.doubleValue, cost.isFinite else { return nil }
             return ExaSpendEntry(ts: date, cost: cost)
         }
@@ -1406,14 +1384,6 @@ final class CPAQuotaClient: @unchecked Sendable {
                           permanent: permanent - permanentSpent)
     }
 
-    private static func isoDate(_ string: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: string) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: string)
-    }
-
     private static func parallelClientID() throws -> String {
         guard let value = try? String(contentsOf: parallelClientIDFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
@@ -1439,16 +1409,7 @@ final class CPAQuotaClient: @unchecked Sendable {
             updated["refresh_token"] = existing
         }
         let data = try JSONSerialization.data(withJSONObject: updated)
-        let url = Self.parallelTokenFile
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        let temporary = url.deletingLastPathComponent()
-            .appendingPathComponent(".oauth-token-\(UUID().uuidString).tmp")
-        try data.write(to: temporary, options: .atomic)
-        if rename(temporary.path, url.path) != 0 {
-            try? FileManager.default.removeItem(at: temporary)
-            throw POSIXError(.EIO)
-        }
+        try AtomicFileWriter.write(data, to: parallelTokenFile)
     }
 
     /// True for failures of the CPA itself (wrong management key, no
@@ -1478,9 +1439,8 @@ final class CPAQuotaClient: @unchecked Sendable {
         case upstream(Int)
         case missingProject
         case unsupportedKind
-        case opencodeInvalidKey
+        case invalidKey
         case opencodeNoEntitlement
-        case deeprelayInvalidKey
         case deeprelayNoSubscription
         case parallelMissingAuth
         case parallelAuthExpired
@@ -1509,9 +1469,8 @@ final class CPAQuotaClient: @unchecked Sendable {
                 return "官方返回 HTTP \(status)"
             case .missingProject: return "账号文件里没有 project_id，查不了额度"
             case .unsupportedKind: return "暂不支持查询这类账号的额度"
-            case .opencodeInvalidKey: return "密钥无效"
+            case .invalidKey: return "密钥无效"
             case .opencodeNoEntitlement: return "没有 Go 订阅，或密钥不在覆盖范围"
-            case .deeprelayInvalidKey: return "密钥无效"
             case .deeprelayNoSubscription: return "没有 deeprelay 订阅"
             case .parallelMissingAuth: return "未授权，到「设置 → API」里授权"
             case .parallelAuthExpired: return "授权失效，到「设置 → API」里重新授权"

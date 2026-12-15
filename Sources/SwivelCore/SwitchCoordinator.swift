@@ -18,6 +18,7 @@ private struct MainQueueBox<Value>: @unchecked Sendable {
 /// Switches, syncs and restores share the live Claude folder and must run one at a time.
 final class SwitchCoordinator {
     private let manager: ProfileManager
+    private let worker = DispatchQueue(label: "Swivel.profileOperations", qos: .userInitiated)
     private var activeOperationID: UUID?   // main-thread only
     private var isPreflighting = false     // main-thread only
 
@@ -53,6 +54,19 @@ final class SwitchCoordinator {
         }
     }
 
+    func performSnapshot(
+        savingAs name: String? = nil,
+        preflight: () -> Bool = { true },
+        onBusy: () -> Void = { NSSound.beep() },
+        onCompletion: @escaping (Result<String, Error>) -> Void
+    ) {
+        perform(preflight: preflight, onBusy: onBusy, onStart: {}, onProgress: { _ in },
+                work: { [manager] _ in
+                    if let name { return try manager.saveCurrent(as: name) }
+                    return try manager.updateCurrent()
+                }, onCompletion: onCompletion)
+    }
+
     func performSync(
         preflight: () -> Bool,
         onBusy: () -> Void = { NSSound.beep() },
@@ -66,13 +80,12 @@ final class SwitchCoordinator {
 
     func performRestore(
         from backup: URL,
-        preflight: () -> Bool,
         onBusy: () -> Void = { NSSound.beep() },
         onStart: @escaping () -> Void,
         onProgress: @escaping (String) -> Void,
         onCompletion: @escaping (Result<SyncEngine.Result, Error>) -> Void
     ) {
-        perform(preflight: preflight, onBusy: onBusy, onStart: onStart, onProgress: onProgress,
+        perform(preflight: { true }, onBusy: onBusy, onStart: onStart, onProgress: onProgress,
                 work: { [manager] in try manager.restoreBackup(backup, progress: $0) },
                 onCompletion: onCompletion)
     }
@@ -109,7 +122,7 @@ final class SwitchCoordinator {
         let progressBox = MainQueueBox(onProgress)
         let completionBox = MainQueueBox(onCompletion)
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        worker.async {
             let outcome = Result {
                 try work { status in
                     DispatchQueue.main.async {

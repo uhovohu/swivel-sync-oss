@@ -3,10 +3,9 @@ import SwiftUI
 struct APIPageView: View {
     @ObservedObject var store: CPAStore
     let style: CPAStyle
-    let openSettings: () -> Void
 
     var body: some View {
-        let subscriptions = store.apiSources.filter { $0.kind.isSubscription }
+        let subscriptions = store.visibleAPIs.filter { $0.kind.isSubscription }
         let groups = apiGroups
         let results = store.apiResults
         QuotaPageScrollView(style: style) {
@@ -26,15 +25,6 @@ struct APIPageView: View {
                         .padding(.leading, style.leftMargin)
                         .padding(.trailing, style.rightMargin)
                 }
-                if store.apiSources.isEmpty {
-                    VStack(spacing: style.emptySpacing) {
-                        Text("还没有配置 API").foregroundStyle(.secondary)
-                        Button("打开设置…", action: openSettings)
-                    }
-                    .font(style.detailFont)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, style.emptyPadding)
-                }
             }
             .padding(.bottom, style.groupTop)
         }
@@ -42,7 +32,7 @@ struct APIPageView: View {
 
     private func subscriptionSection(sources: [APISource], results: [String: APIBalance]) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            style.sectionHeader("API 订阅", count: sources.count, time: sources.compactMap { store.apiQueryTime(id: $0.id) }.min())
+            style.sectionHeader("API 订阅", count: sources.count, time: sources.filter { store.isAPIUsageEnabled($0.id) }.compactMap { store.apiQueryTime(id: $0.id) }.min())
                 .padding(.top, style.groupTop)
                 .padding(.bottom, style.groupAccountsGap)
 
@@ -50,11 +40,11 @@ struct APIPageView: View {
                 ForEach(sources) { source in
                     let key = QuotaRecordStore.apiKey(source.id)
                     CPAAccountView(account: subscriptionAccount(source: source, result: results[source.id]),
-                                   collapseKey: key, style: style, usageEnabled: true,
+                                   collapseKey: key, style: style, usageEnabled: store.isAPIUsageEnabled(source.id),
                                    isQuerying: store.isQueryingAPI(id: source.id),
                                    refresh: { store.refreshAPI(id: source.id) },
                                    move: { moveSubscription(id: source.id, offset: $0) },
-                                   toggleUsage: nil)
+                                   toggleUsage: { store.toggleAPIUsage(source.id) })
                 }
             }
         }
@@ -72,7 +62,7 @@ struct APIPageView: View {
 
     private func moveSubscription(id: String, offset: Int) {
         let sources = store.apiSources
-        let indices = sources.indices.filter { sources[$0].kind.isSubscription }
+        let indices = sources.indices.filter { sources[$0].kind.isSubscription && store.isAPIVisible(sources[$0].id) }
         guard let from = indices.firstIndex(where: { sources[$0].id == id }),
               indices.indices.contains(from + offset) else { return }
         try? store.moveAPI(id: id, offset: indices[from + offset] - indices[from])
@@ -86,7 +76,7 @@ struct APIPageView: View {
 
             VStack(alignment: .leading, spacing: style.accountGap) {
                 ForEach(groups) { group in
-                    APIServiceView(group: group, results: results, style: style,
+                    APIServiceView(store: store, group: group, results: results, style: style,
                                    move: { store.moveAPIService(group.kind, delta: $0) })
                 }
             }
@@ -94,8 +84,9 @@ struct APIPageView: View {
     }
 
     private var apiGroups: [APIServiceGroup] {
-        store.apiServiceKinds.map { kind in
-            APIServiceGroup(kind: kind, sources: store.apiSources.filter { $0.kind == kind })
+        store.apiServiceKinds.compactMap { kind in
+            let sources = store.visibleAPIs.filter { $0.kind == kind }
+            return sources.isEmpty ? nil : APIServiceGroup(kind: kind, sources: sources)
         }
     }
 }
@@ -117,6 +108,7 @@ private struct APIServiceGroup: Identifiable {
 }
 
 private struct APIServiceView: View {
+    @ObservedObject var store: CPAStore
     let group: APIServiceGroup
     let results: [String: APIBalance]
     let style: CPAStyle
@@ -124,7 +116,8 @@ private struct APIServiceView: View {
     @AppStorage private var collapsed: Bool
     @State private var hovering = false
 
-    init(group: APIServiceGroup, results: [String: APIBalance], style: CPAStyle, move: @escaping (Int) -> Void) {
+    init(store: CPAStore, group: APIServiceGroup, results: [String: APIBalance], style: CPAStyle, move: @escaping (Int) -> Void) {
+        self.store = store
         self.group = group
         self.results = results
         self.style = style
@@ -177,6 +170,12 @@ private struct APIServiceView: View {
         Menu {
             Button("上移") { move(-1) }
             Button("下移") { move(1) }
+            Divider()
+            ForEach(group.sources) { source in
+                Toggle(group.sources.count == 1 ? "查询用量" : "查询用量 · \(source.name)",
+                       isOn: Binding(get: { store.isAPIUsageEnabled(source.id) },
+                                     set: { _ in store.toggleAPIUsage(source.id) }))
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(style.rowMenuFont)

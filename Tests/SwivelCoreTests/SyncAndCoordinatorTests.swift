@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Foundation
 import Testing
 @testable import SwivelCore
@@ -20,6 +21,36 @@ private final class SyncTestBox<T>: @unchecked Sendable {
 
 @Suite("SyncEngine, SyncSettings & SwitchCoordinator")
 struct SyncAndCoordinatorTests {
+    @Test @MainActor func toolbarResourcesAreUniformTemplates() throws {
+        for page in SettingsPage.allCases {
+            let image = try #require(page.image)
+            #expect(image.isTemplate)
+            #expect(image.size == NSSize(width: 32, height: 32))
+            #expect(image.representations.first is NSPDFImageRep)
+        }
+    }
+
+    @Test @MainActor func settingsSheetStopsAfterThirteenRows() throws {
+        final class Rows: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+            var count = 13
+            func numberOfRows(in tableView: NSTableView) -> Int { count }
+        }
+        let rows = Rows()
+        let (scroll, table) = SettingsTableBuilder.makeScrollView(
+            columns: [.init(id: "account", title: "账号"), .init(id: "action", title: "显示", width: 48)],
+            dataSource: rows, delegate: rows)
+        let proposal = ProposedViewSize(width: 520, height: nil)
+        table.reloadData()
+        let size = try #require(SettingsTableBuilder.sheetSize(proposal, scroll: scroll))
+        let header = try #require(table.headerView)
+        #expect(size.height == header.frame.height + table.rect(ofRow: 12).maxY)
+        rows.count = 14
+        table.reloadData()
+        #expect(SettingsTableBuilder.sheetSize(proposal, scroll: scroll) == size)
+        #expect(table.tableColumns[0].resizingMask == .autoresizingMask)
+        #expect(table.tableColumns[1].minWidth == 48 && table.tableColumns[1].maxWidth == 48)
+    }
+
     private func makeTempHome() -> URL {
         URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("swivel-sync-test-\(UUID().uuidString)")
@@ -134,7 +165,11 @@ struct SyncAndCoordinatorTests {
         #expect(runningRes.output == "全量同步要先退出 Claude App")
 
         try writeCard(in: dirOne, sid: "c1", title: "First", lastActivityAt: 1000)
+        try mgr.setStateValue("syncDisabled", ["Claude-3p"])
+        #expect(!SyncEngine.run(manager: mgr, dryRun: true).output.contains("-> Gateway"))
+        try mgr.setStateValue("syncDisabled", [String]())
         let result = SyncEngine.run(manager: mgr)
+        #expect(result.output.contains("One -> Gateway"))
         #expect(result.ok)
         #expect(result.changed > 0)
         let bkRoot = SyncEngine.backupRoot(for: mgr)
@@ -189,7 +224,7 @@ struct SyncAndCoordinatorTests {
 
         let preview = SyncEngine.run(manager: mgr, dryRun: true)
         #expect(preview.output.contains("文件夹顺序 One -> Two"))
-        #expect(preview.output.contains("文件夹顺序 One -> Claude-3p"))
+        #expect(preview.output.contains("文件夹顺序 One -> Gateway"))
         #expect(!preview.output.contains("-> Three"))
 
         #expect(SyncEngine.run(manager: mgr).ok)
@@ -208,7 +243,64 @@ struct SyncAndCoordinatorTests {
         #expect(SyncEngine.run(manager: mgr).changed == 0)
     }
 
-    @Test func syncSettingsSavesOnlyChangedItemsAndProtectsMissingDirsAndBackupKeep() throws {
+    @Test @MainActor func restoredClaudePageLoadsExactlyOnce() async throws {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+        defaults.setVolatileDomain(["settingsSelectedPage": SettingsPage.claude.rawValue],
+                                   forName: UserDefaults.argumentDomain)
+        let selection = SettingsSelection(defaults: defaults)
+        let model = SyncSettingsModel(manager: makeManager(home: home), onSyncNow: {}, onRestore: {})
+        var loads: [Task<Void, Never>] = []
+        let tabs = SettingsTabController(selection: selection, onPageVisible: { page in
+            if page == .claude { loads.append(model.reload()) }
+        }, makePage: { _ in AnyView(EmptyView()) })
+        #expect(tabs.selectedTabViewItemIndex == SettingsPage.allCases.firstIndex(of: .claude))
+        #expect(loads.count == 1)
+        for load in loads { await load.value }
+        #expect(model.rows.map(\.name) == [SyncEngine.thirdPartyName])
+    }
+
+    @Test @MainActor func lazySidebarDiscoveryIgnoresSupersededOverrides() async throws {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let manager = makeManager(home: home)
+        let original = try #require(try setupProfileWithSidebar(in: home, name: "Work", uuid: "id", createSidebar: true))
+        let replacement = home.appendingPathComponent("replacement")
+        try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: true)
+        try manager.setStateValue("backupKeep", 20)
+        let model = SyncSettingsModel(manager: manager, onSyncNow: {}, onRestore: {})
+        #expect(model.rows.isEmpty && model.keep == 10)
+        await model.reload().value
+        #expect(model.keep == 20)
+        #expect(model.rows.first?.dir?.resolvingSymlinksInPath().path == original.resolvingSymlinksInPath().path)
+        let stale = model.reload()
+        try manager.setStateValue("syncDirOverrides", ["Work": replacement.path])
+        try manager.setStateValue("activeGateway", "gateway")
+        let latest = model.reload()
+        model.setEnabled("Work", false)
+        await stale.value
+        await latest.value
+        #expect(model.rows.first?.dir?.path == replacement.path)
+        #expect(model.rows.first?.userDisabled == true)
+        #expect(model.rows.last?.isActive == true)
+    }
+
+    @Test func sidebarPrefersMostCardsThenNewestDirectory() throws {
+        let home = makeTempHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let manager = makeManager(home: home)
+        let first = try #require(try setupProfileWithSidebar(in: home, name: "Work", uuid: "id", createSidebar: true))
+        let second = first.deletingLastPathComponent().appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+        try writeCard(in: first, sid: "first", title: "First", lastActivityAt: 1)
+        #expect(SyncEngine.discoverSides(manager: manager).first?.dir?.lastPathComponent == "org-main")
+        try writeCard(in: second, sid: "second", title: "Second", lastActivityAt: 2)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: first.path)
+        #expect(SyncEngine.discoverSides(manager: manager).first?.dir?.lastPathComponent == "other")
+    }
+
+    @Test @MainActor func syncSettingsSavesOnlyChangedItemsAndProtectsMissingDirsAndBackupKeep() async throws {
         let home = makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let fm = FileManager.default
@@ -219,6 +311,7 @@ struct SyncAndCoordinatorTests {
         _ = try setupProfileWithSidebar(in: home, name: "MissingYet", uuid: "uuid-missing", createSidebar: false)
 
         let model = SyncSettingsModel(manager: mgr, onSyncNow: {}, onRestore: {})
+        await model.reload().value
         #expect(model.keep == 10)
         #expect(mgr.syncBackupKeep() == nil)
         #expect(mgr.syncDisabledSides().isEmpty)
@@ -226,7 +319,7 @@ struct SyncAndCoordinatorTests {
         // Changing unrelated sync options must NOT write MissingYet into syncDisabled or set backupKeep.
         model.set(\.notify, "syncNotify", true)
         model.set(\.deletes, "syncDeletes", false)
-        #expect(mgr.syncNotify == true)
+        #expect(mgr.syncState().notify == true)
         #expect(mgr.syncDeletes == false)
         #expect(mgr.syncDisabledSides().isEmpty)
         #expect(mgr.syncBackupKeep() == nil)
@@ -240,7 +333,7 @@ struct SyncAndCoordinatorTests {
         let dirNow = home
             .appendingPathComponent("Library/Application Support/Claude/claude-code-sessions/uuid-missing/org-main")
         try fm.createDirectory(at: dirNow, withIntermediateDirectories: true)
-        model.reload()
+        await model.reload().value
         let missingRow = try #require(model.rows.first { $0.name == "MissingYet" })
         #expect(missingRow.enabled == true)
 
@@ -268,7 +361,7 @@ struct SyncAndCoordinatorTests {
         #expect(countAfterConfirm == 5)
     }
 
-    @Test func missingFolderAccountCanBeExplicitlyUntickedToUnblockSync() throws {
+    @Test @MainActor func missingFolderAccountCanBeExplicitlyUntickedToUnblockSync() async throws {
         let home = makeTempHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let mgr = makeManager(home: home)
@@ -279,6 +372,7 @@ struct SyncAndCoordinatorTests {
 
         // Missing folder, not unticked: shown as taking part, and it blocks sync.
         let model = SyncSettingsModel(manager: mgr, onSyncNow: {}, onRestore: {})
+        await model.reload().value
         let before = try #require(model.rows.first { $0.name == "MissingYet" })
         #expect(before.dir == nil)
         #expect(before.enabled == true)
@@ -299,6 +393,7 @@ struct SyncAndCoordinatorTests {
 
         // A reopened window keeps the two states apart.
         let reopened = SyncSettingsModel(manager: mgr, onSyncNow: {}, onRestore: {})
+        await reopened.reload().value
         let reloaded = try #require(reopened.rows.first { $0.name == "MissingYet" })
         #expect(reloaded.enabled == false)
         #expect(reloaded.userDisabled == true)
@@ -406,7 +501,7 @@ struct SyncAndCoordinatorTests {
         let syncTooltip = statusButton.toolTip
         AppDelegate.applyIdleStatusBarState(
             to: statusButton,
-            manager: mgr,
+            state: mgr.menuState(),
             coordinator: coordinator,
             icon: idleIcon
         )
@@ -445,7 +540,7 @@ struct SyncAndCoordinatorTests {
         // Once idle, applyIdleStatusBarState restores normal icon and tooltip.
         AppDelegate.applyIdleStatusBarState(
             to: statusButton,
-            manager: mgr,
+            state: mgr.menuState(),
             coordinator: coordinator,
             icon: idleIcon
         )
@@ -490,7 +585,7 @@ struct SyncAndCoordinatorTests {
         let switchTooltip = statusButton.toolTip
         AppDelegate.applyIdleStatusBarState(
             to: statusButton,
-            manager: mgr,
+            state: mgr.menuState(),
             coordinator: coordinator,
             icon: idleIcon
         )

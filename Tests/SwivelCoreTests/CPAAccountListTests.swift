@@ -104,6 +104,18 @@ struct CPAAccountListTests {
         #expect(list.orderedAccounts == [entry("beta"), entry("alpha"), entry("delta"), entry("gamma")])
     }
 
+    @Test func hiddenAccountsKeepTheirSlotAndLosePreferencesOnRemoval() throws {
+        var list = CPAAccountList(accounts: [entry("alpha"), entry("beta"), entry("gamma")])
+        list.toggleHidden("beta.json")
+        list.moveAccount("alpha.json", delta: 1)
+        #expect(list.accountOrder == ["gamma.json", "beta.json", "alpha.json"])
+        let saved = try JSONEncoder().encode(list)
+        list = try JSONDecoder().decode(CPAAccountList.self, from: saved)
+        #expect(list.hidden == ["beta.json"] && list.isUsageEnabled("beta.json"))
+        list.acceptAccounts([entry("alpha"), entry("gamma")])
+        #expect(list.hidden == [])
+    }
+
     @Test func removedAccountsLoseOrderAndDisabledPreferences() {
         var list = CPAAccountList(
             accounts: [entry("alpha"), entry("beta"), entry("gamma")],

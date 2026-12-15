@@ -42,19 +42,18 @@ enum MenuStyle {
     static func colorSwatch(hex: String) -> NSImage? {
         guard let color = NSColor(hexString: hex) else { return nil }
         let size = NSSize(width: 12, height: 12)
-        let img = NSImage(size: size)
-        img.lockFocus()
-        color.setFill()
-        NSBezierPath(roundedRect: NSRect(origin: .zero, size: size), xRadius: 3, yRadius: 3).fill()
-        NSColor.separatorColor.setStroke()
-        let border = NSBezierPath(
-            roundedRect: NSRect(origin: .zero, size: size).insetBy(dx: 0.25, dy: 0.25),
-            xRadius: 3, yRadius: 3
-        )
-        border.lineWidth = 0.5
-        border.stroke()
-        img.unlockFocus()
-        return img
+        return NSImage(size: size, flipped: false) { rect in
+            color.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3).fill()
+            NSColor.separatorColor.setStroke()
+            let border = NSBezierPath(
+                roundedRect: rect.insetBy(dx: 0.25, dy: 0.25),
+                xRadius: 3, yRadius: 3
+            )
+            border.lineWidth = 0.5
+            border.stroke()
+            return true
+        }
     }
 
     /// Status colors for the popover banner and footer dot.
@@ -93,8 +92,12 @@ private struct GlassLegibilityScrim: ViewModifier {
 }
 
 extension View {
-    /// See `GlassLegibilityScrim`.
+    @ViewBuilder
     func glassLegibilityScrim() -> some View {
-        modifier(GlassLegibilityScrim())
+        if #available(macOS 26, *) {
+            self
+        } else {
+            modifier(GlassLegibilityScrim())
+        }
     }
 }

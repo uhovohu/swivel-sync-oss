@@ -113,7 +113,7 @@ private final class SecretStoreFixture {
         lockURL: lockURL,
         writeSecrets: { [writeError] data, url in
             if let writeError { throw writeError }
-            try SecretFileWriter.write(data, to: url)
+            try AtomicFileWriter.write(data, to: url, directoryPermissions: 0o700)
         }
     )
 

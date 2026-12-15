@@ -133,7 +133,7 @@ struct ProfileManagerTests {
         try makeProfile("Temp")
         try makeProfile("Keep")
         try manager.setStateValue("activeProfile", "Keep")
-        for key in ["usageDisabled", "order", "syncDisabled"] {
+        for key in ["usageDisabled", "hidden", "order", "syncDisabled"] {
             try manager.setStateValue(key, ["Temp", "Keep"])
         }
         try manager.setStateValue("syncDirOverrides", ["Temp": "/temp", "Keep": "/keep"])
@@ -143,14 +143,15 @@ struct ProfileManagerTests {
         try manager.delete(profile: "Temp")
 
         #expect(manager.activeProfile() == "Keep")
-        #expect(manager.usageDisabled() == ["Keep"])
+        #expect(manager.menuState().disabled == ["Keep"])
+        #expect(manager.menuState().hidden == ["Keep"])
         #expect(manager.syncDisabledSides() == ["Keep"])
         #expect(manager.syncDirOverrides() == ["Keep": "/keep"])
         #expect(manager.profileColorHex(for: "Temp") == nil)
         #expect(manager.profileColorHex(for: "Keep") == "#BE3A3A")
         // A newly created account with that name must not inherit old flags.
         try makeProfile("Temp")
-        #expect(!manager.usageDisabled().contains("Temp"))
+        #expect(!manager.menuState().disabled.contains("Temp"))
         #expect(manager.listProfiles() == ["Keep", "Temp"])
     }
 
@@ -176,7 +177,7 @@ struct ProfileManagerTests {
                 withIntermediateDirectories: true
             )
         }
-        let names = manager.listBackups(for: "P").map { $0.directoryName }
+        let names = manager.listBackups(for: "P")
         #expect(names == testCase.expected.map { "Claude.backup.\($0)" })
     }
 
@@ -246,6 +247,41 @@ struct ProfileManagerTests {
             try plistContent.write(to: plistURL, atomically: true, encoding: .utf8)
         } else if fm.fileExists(atPath: plistURL.path) {
             try fm.removeItem(at: plistURL)
+        }
+    }
+
+    @Test @MainActor func snapshotRejectsOverlapAndReturnsToMain() async throws {
+        defer { cleanup() }
+        try writeLiveSession("original")
+        let fail = LockedBox(false)
+        let mgr = ProfileManager(home: home, keychainReader: {
+            Thread.sleep(forTimeInterval: 0.08)
+            if fail.value { throw KeychainError.runFailed(1, "fake") }
+            return "fake"
+        }, claudeApp: Self.fakeHooks())
+        let coordinator = SwitchCoordinator(manager: mgr)
+        try mgr.saveCurrent(as: "Original")
+        var rejected = 0
+        let result: Result<String, Error> = await withCheckedContinuation { continuation in
+            coordinator.performSnapshot(savingAs: "Work") { result in
+                dispatchPrecondition(condition: .onQueue(.main))
+                continuation.resume(returning: result)
+            }
+            coordinator.performSnapshot(onBusy: { rejected += 1 }) { _ in Issue.record("queued") }
+            coordinator.performSwitch(to: .profile("Original"), preflight: { true }, onBusy: { rejected += 1 },
+                onStart: {}, onProgress: { _ in }, onSuccess: {}, onFailure: { _ in })
+        }
+        #expect(try result.get() == "Work")
+        #expect(rejected == 2)
+        try writeLiveSession("changed")
+        fail.value = true
+        for name: String? in ["Work", nil] {
+            let failed: Result<String, Error> = await withCheckedContinuation { continuation in
+                coordinator.performSnapshot(savingAs: name) { continuation.resume(returning: $0) }
+            }
+            if case .success = failed { Issue.record("expected failure") }
+            #expect(!coordinator.isBusy)
+            #expect(try String(contentsOf: home.appendingPathComponent("Library/Application Support/Swivel/profiles/Work/Claude/Cookies")) == "original")
         }
     }
 
@@ -419,7 +455,7 @@ struct ProfileManagerTests {
         defer { cleanup() }
         try writeLiveSession("original")
         try manager.saveCurrent(as: "Work")
-        #expect(manager.existingProfileName(matching: "work") == nil)
+        #expect(!manager.hasProfile("work"))
         try writeLiveSession("replacement")
         #expect(throws: ProfileError.self) { try manager.saveCurrent(as: "work") }
         #expect(throws: ProfileError.self) { try manager.rename(profile: "Work", to: "work") }
@@ -448,7 +484,7 @@ struct ProfileManagerTests {
         let backups = mgr.listBackups(for: "Work")
         #expect(backups.count == 3)
         let sessions = try backups.map {
-            try String(contentsOf: profile.appendingPathComponent($0.directoryName).appendingPathComponent("Cookies"), encoding: .utf8)
+            try String(contentsOf: profile.appendingPathComponent($0).appendingPathComponent("Cookies"), encoding: .utf8)
         }
         #expect(sessions == ["session-3", "session-2", "session-1"])
     }

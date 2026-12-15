@@ -19,7 +19,7 @@ app locally.
 Requirements:
 
 - macOS 13 Ventura or later
-- Swift 5.9+ (Xcode 15 or [swift.org](https://www.swift.org/download/))
+- Xcode 26 or later (`build-app.sh` compiles the app icon with its `actool`)
 - Claude Desktop installed and launched at least once
 
 Build and run:

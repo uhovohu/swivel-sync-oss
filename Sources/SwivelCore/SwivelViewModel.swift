@@ -8,6 +8,7 @@ struct AccountDisplay: Identifiable {
     let name: String
     let colorHex: String?
     let isActive: Bool
+    var hidden = false
     /// This account's last live usage (claude.ai), from its stored record.
     /// nil when the account has never been queried successfully.
     var liveUsage: LiveUsage?
@@ -46,9 +47,6 @@ struct UIActions {
     var syncPreview: () -> Void = {}
     var syncSettings: () -> Void = {}
     var settings: () -> Void = {}
-    var localSettings: () -> Void = {}
-    var cpaSettings: () -> Void = {}
-    var apiSettings: () -> Void = {}
     // Gateways
     var switchToGateway: (String) -> Void = { _ in }
     var addGateway: () -> Void = {}
@@ -56,7 +54,6 @@ struct UIActions {
     var moveGateway: (_ id: String, _ offset: Int) -> Void = { _, _ in }
     var setGatewayColor: (_ id: String, _ hex: String?) -> Void = { _, _ in }
     var deleteGateway: (String) -> Void = { _ in }
-    var openSyncBackups: () -> Void = {}
 }
 
 final class SwivelViewModel: ObservableObject {
@@ -76,6 +73,7 @@ final class SwivelViewModel: ObservableObject {
     private let usageExportURL: URL
     private var sweep: String?
     private var sweepRequested = false
+    private var exportNeeded = true
     private var switching = false
 
     /// Accounts with a live query in flight.
@@ -103,38 +101,67 @@ final class SwivelViewModel: ObservableObject {
     /// The oldest query time among the accounts shown (the header's time).
     /// Accounts never queried, and accounts with queries turned off, don't count.
     var oldestQueryTime: Date? {
-        accounts.filter { !$0.usageOff }.compactMap { $0.liveUsage?.fetchedAt }.min()
+        visibleAccounts.filter { !$0.usageOff }.compactMap { $0.liveUsage?.fetchedAt }.min()
+    }
+
+    var visibleAccounts: [AccountDisplay] { accounts.filter { !$0.hidden || $0.isActive } }
+
+    func togglePreference(_ name: String, visibility: Bool) {
+        do {
+            if visibility { try manager.toggleHidden(for: name) }
+            else { try manager.toggleUsage(for: name) }
+            refresh()
+        } catch {
+            Dialogs.alert("保存设置失败", style: .warning, detail: error.localizedDescription)
+        }
     }
 
     /// Rebuild the published snapshot from profile metadata and stored records.
     /// Never touches the network.
-    func refresh() {
+    func updateServiceStatus(_ status: ClaudeStatusSnapshot) {
+        serviceStatus = status
+    }
+
+    @discardableResult
+    func refresh() -> ProfileManager.MenuState {
+        let state = manager.menuState()
+        refresh(state)
+        return state
+    }
+
+    private func refresh(_ state: ProfileManager.MenuState) {
         dispatchPrecondition(condition: .onQueue(.main))
 
-        let profiles = manager.listProfiles()
-        activeName = manager.activeProfile()
+        activeName = state.active
         serviceStatus = statusChecker.latest
 
-        gateways = manager.gateways()
-        activeGatewayID = manager.activeGateway()
+        gateways = state.gateways
+        activeGatewayID = state.activeGateway
         refreshGatewayUsage()
 
-        let usageOffList = manager.usageDisabled()
-        accounts = profiles.map { name in
+        let rows = state.profiles.map { name in
             // In gateway mode the ✓ belongs to the gateway.
             let record = records.record(QuotaRecordStore.claudeKey(name))
             return AccountDisplay(
                 name: name,
-                colorHex: manager.profileColorHex(for: name),
+                colorHex: state.colors[name],
                 isActive: name == activeName && activeGatewayID == nil,
+                hidden: state.hidden.contains(name),
                 liveUsage: recordedLive(record),
                 usageError: record?.error,
-                usageOff: usageOffList.contains(name),
+                usageOff: state.disabled.contains(name),
                 isQuerying: querying.contains(name)
             )
         }
 
+        if !accounts.elementsEqual(rows, by: Self.sameExport) { exportNeeded = true }
+        accounts = rows
         exportUsage()
+    }
+
+    private static func sameExport(_ lhs: AccountDisplay, _ rhs: AccountDisplay) -> Bool {
+        lhs.name == rhs.name && lhs.isActive == rhs.isActive && lhs.usageOff == rhs.usageOff
+            && lhs.liveUsage == rhs.liveUsage && lhs.usageError == rhs.usageError
     }
 
     /// Recount gateway tokens off the main thread. Local files only.
@@ -171,18 +198,16 @@ final class SwivelViewModel: ObservableObject {
             if sweepRequested { exportUsage() }
             return false
         }
-        let usageOffList = manager.usageDisabled()
-        let active = manager.activeProfile()
-        let profiles = manager.listProfiles()
-        let targets: [(name: String, dir: URL)] = (name.map { [$0] } ?? profiles).compactMap { profile in
-            let isActive = (profile == active)
-            guard profiles.contains(profile), !usageOffList.contains(profile), !querying.contains(profile),
+        let state = manager.menuState()
+        let targets: [(name: String, dir: URL)] = state.profiles.compactMap { profile in
+            let isActive = (profile == state.active)
+            guard (name == nil || name == profile), !state.disabled.contains(profile), !querying.contains(profile),
                   records.isDue(QuotaRecordStore.claudeKey(profile)),
-                  let dir = isActive ? manager.claudeDir : manager.snapshotClaudeDir(for: profile)
+                  let dir = isActive ? manager.claudeDir : manager.snapshotDirForListedProfile(profile)
             else { return nil }
             return (profile, dir)
         }
-        guard !targets.isEmpty else { refresh(); return false }
+        guard !targets.isEmpty else { refresh(state); return false }
 
         let names = targets.map(\.name)
         records.markAttempt(names.map(QuotaRecordStore.claudeKey))
@@ -205,11 +230,12 @@ final class SwivelViewModel: ObservableObject {
                 row.isQuerying = false
                 row.liveUsage = self.recordedLive(record)
                 row.usageError = record?.error
+                if !Self.sameExport(self.accounts[index], row) { self.exportNeeded = true }
                 self.accounts[index] = row
             }
             self.exportUsage()
         }
-        refresh()
+        refresh(state)
         return true
     }
 
@@ -238,9 +264,10 @@ final class SwivelViewModel: ObservableObject {
         switching = true
     }
 
-    func accountSwitchFinished() {
+    @discardableResult
+    func accountSwitchFinished() -> ProfileManager.MenuState {
         switching = false
-        refresh()
+        return refresh()
     }
 
     /// An account's stored record, in the shape the row draws.
@@ -259,7 +286,7 @@ final class SwivelViewModel: ObservableObject {
 
     /// An account was renamed or deleted: its record follows.
     func moveRecord(from oldName: String, to newName: String?) {
-        records.mutate { file in
+        records.mutate([.claude]) { file in
             let record = file.records.removeValue(forKey: QuotaRecordStore.claudeKey(oldName))
             if let newName = newName, let record = record {
                 file.records[QuotaRecordStore.claudeKey(newName)] = record
@@ -277,16 +304,16 @@ final class SwivelViewModel: ObservableObject {
     /// The separate sweep marker changes only when an explicit whole-page
     /// round finishes. Local refreshes never mark a query complete.
     private func exportUsage() {
-        guard querying.isEmpty else { return }
+        guard querying.isEmpty, sweepRequested || exportNeeded else { return }
         if sweepRequested {
             sweep = UUID().uuidString
             sweepRequested = false
+            exportNeeded = true
         }
-        let iso = ISO8601DateFormatter()
         func win(_ w: LiveUsage.Window?) -> Any {
             guard let w = w else { return NSNull() }
             return ["pct": Int((w.utilization * 100).rounded()),
-                    "resetsAt": w.resetsAt.map { iso.string(from: $0) } ?? NSNull()] as [String: Any]
+                    "resetsAt": w.resetsAt.map { $0.ISO8601Format() } ?? NSNull()] as [String: Any]
         }
         let rows: [[String: Any]] = accounts.map { a in
             var r: [String: Any] = ["name": a.name, "active": a.isActive]
@@ -296,14 +323,15 @@ final class SwivelViewModel: ObservableObject {
                 r["fiveHour"] = win(live.fiveHour)
                 r["sevenDay"] = win(live.sevenDay)
                 r["sevenDayFable"] = win(live.sevenDayFable)
-                r["fetchedAt"] = iso.string(from: live.fetchedAt)
+                r["fetchedAt"] = live.fetchedAt.ISO8601Format()
             }
             return r
         }
-        var obj: [String: Any] = ["updatedAt": iso.string(from: Date()), "accounts": rows]
+        var obj: [String: Any] = ["updatedAt": Date().ISO8601Format(), "accounts": rows]
         if let sweep { obj["sweep"] = sweep }
-        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]) {
-            try? data.write(to: usageExportURL, options: .atomic)
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]),
+           (try? data.write(to: usageExportURL, options: .atomic)) != nil {
+            exportNeeded = false
         }
     }
 }

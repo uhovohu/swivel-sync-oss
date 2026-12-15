@@ -1,9 +1,10 @@
 import Foundation
 import Testing
+@testable import SwivelCore
 
 @Suite("Claude CLI refresh and freshness")
 struct ClaudeUsageCommandTests {
-    private func python(_ body: String) throws {
+    private func python(_ body: String, records: URL? = nil) throws {
         let script = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("scripts/_quota_usage.py")
@@ -13,7 +14,10 @@ struct ClaudeUsageCommandTests {
         import contextlib, io, json, runpy, sys, types
         from datetime import datetime, timezone
         g = runpy.run_path(sys.argv[1])["refresh"].__globals__
-        path = object()
+        class InputPath:
+            def stat(self):
+                return types.SimpleNamespace(st_dev=1, st_ino=1, st_mtime_ns=int(clock.now * 1e9), st_size=10)
+        path = InputPath()
         class Clock:
             def __init__(self): self.now = 0
             def monotonic(self): return self.now
@@ -26,7 +30,7 @@ struct ClaudeUsageCommandTests {
             return types.SimpleNamespace(returncode=0)
         g["subprocess"] = types.SimpleNamespace(run=notify, DEVNULL=-3)
         \(body)
-        """, script.path]
+        """, script.path, records?.path ?? ""]
         let output = Pipe()
         process.standardOutput = output
         process.standardError = output
@@ -35,6 +39,40 @@ struct ClaudeUsageCommandTests {
         process.waitUntilExit()
         let text = String(decoding: data, as: UTF8.self)
         #expect(process.terminationStatus == 0, "\(text)")
+    }
+
+    @Test @MainActor func blockedWriterPublishesOnlyLatestPendingRound() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("records.json")
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        var writes = 0
+        let records = QuotaRecordStore(url: url) { file, path in
+            QuotaRecordStore.save(file, to: path)
+            writes += 1
+            if writes == 1 {
+                started.signal()
+                _ = resume.wait(timeout: .now() + 5)
+            }
+        }
+        records.markAttempt(["local/test"])
+        #expect(started.wait(timeout: .now() + 3) == .success)
+        let old = try FileHandle(forReadingFrom: url)
+        defer { try? old.close() }
+        for index in 1...20 { records.update("local/test") { $0.plan = "plan-\(index)" } }
+        records.mutate { $0.completeSweep(.local) }
+        resume.signal()
+        records.flush()
+        #expect(writes == 2)
+        let previous = try JSONSerialization.jsonObject(with: old.readDataToEndOfFile()) as? [String: Any]
+        #expect(previous?["sweeps"] == nil)
+        try python("""
+        from pathlib import Path
+        data, note = g['refresh'](Path(sys.argv[2]), 'local', {}, 5)
+        assert note is None and data['sweeps']['local']
+        assert data['records']['local/test']['plan'] == 'plan-20'
+        """, records: url)
     }
 
     @Test func ordinaryExportsKeepCompletionMarker() throws {
@@ -80,6 +118,21 @@ struct ClaudeUsageCommandTests {
         data, note = g["refresh"](path, "claude", {"sweep": "old"}, 60)
         assert note is None and data["sweep"] == "finished"
         assert 55 <= clock.now < 56
+        """)
+    }
+
+    @Test func refreshSkipsStableFilesAndRetriesIncompleteReplacements() throws {
+        try python("""
+        stamps = iter([None, 1, 1, 2, 2])
+        def stat():
+            inode = next(stamps)
+            if inode is None: raise FileNotFoundError()
+            return types.SimpleNamespace(st_dev=1, st_ino=inode, st_mtime_ns=1, st_size=10)
+        path.stat = stat
+        exports = iter([{"sweeps": {"api": "other"}}, None, {"sweeps": {"local": "done"}}])
+        g["load"] = lambda path: next(exports)
+        data, note = g["refresh"](path, "local", None, 60)
+        assert note is None and data["sweeps"]["local"] == "done" and clock.now == 1.5
         """)
     }
 
@@ -195,7 +248,7 @@ struct ClaudeUsageCommandTests {
         """)
     }
 
-    @Test func disabledAccountsShowOffMarkerAtEndOfLine() throws {
+    @Test func disabledAccountsAreExcludedFromCommandOutput() throws {
         try python("""
         now = datetime(2026, 11, 18, 2, 0, tzinfo=timezone.utc)
         data = {"accounts": [
@@ -206,13 +259,32 @@ struct ClaudeUsageCommandTests {
         with contextlib.redirect_stdout(output):
             g["claude_output"](data, now)
         lines = output.getvalue().splitlines()
-        paused_line = next(line for line in lines if "paused " in line)
-        paused_never_line = next(line for line in lines if "paused_never" in line)
+        assert "paused" not in output.getvalue()
         active_line = next(line for line in lines if "active" in line)
-        assert paused_line.endswith("40 分钟前（已关闭查询）"), paused_line
-        assert paused_never_line.endswith("尚未查询（已关闭查询）"), paused_never_line
         assert active_line.endswith("刚刚") and "已关闭查询" not in active_line, active_line
         assert not notifications
+        """)
+    }
+
+    @Test func commandsIgnoreVisibilityAndRespectQueryPreferences() throws {
+        try python("""
+        now = datetime(2026, 11, 18, 2, 0, tzinfo=timezone.utc)
+        sources = [{"id": "hidden", "name": "background", "hidden": True, "kind": "deepseek"},
+                   {"id": "off", "name": "paused", "usageDisabled": True, "kind": "deepseek"}]
+        local = g["configuration"]({"localLogins": sources}, "localLogins")
+        assert [item["id"] for item in local] == ["hidden"]
+        for kind in ("api", "cpa", "quick"):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                if kind == "api":
+                    g["api_output"]({"apiHidden": ["hidden"], "apiUsageDisabled": ["off"]}, sources, now)
+                else:
+                    group = [{"id": "server"}]
+                    data = {kind + "Lists": {"server": {"accounts": sources, "hidden": ["hidden"], "usageDisabled": ["off"]}}}
+                    g["subscription_output"](data, group if kind == "cpa" else [], now, "cpa", group if kind == "quick" else [])
+            text = output.getvalue()
+            assert ("background" if kind == "api" else "hidden") in text, text
+            assert "paused" not in text and "off" not in text, text
         """)
     }
 

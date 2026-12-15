@@ -1,19 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// Left-click toggles the popover. Right-click opens the About / Quit menu.
-final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
-    private let statusItem: NSStatusItem
+/// Left-click toggles the popover.
+final class StatusItemController: NSObject, NSPopoverDelegate {
     private let popover = NSPopover()
-    private let fallbackMenu: NSMenu
 
     // Accessory apps do not always deactivate when another app receives a click.
     private var clickOutsideMonitor: Any?
 
-    /// Behind-window glass installed under the popover's content. SwiftUI
-    /// materials blend within-window only, which over the popover's own
-    /// background reads as a flat tint; this blurs the actual desktop
-    /// behind the popover.
+    /// Behind-window blur for systems without native popover glass.
     private lazy var glassView: NSVisualEffectView = {
         let v = NSVisualEffectView()
         v.material = .hudWindow
@@ -24,13 +19,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
 
     var onWillShow: (() -> Void)?
 
-    init(
-        statusItem: NSStatusItem,
-        rootView: PopoverRootView,
-        fallbackMenu: NSMenu
-    ) {
-        self.statusItem = statusItem
-        self.fallbackMenu = fallbackMenu
+    init(statusItem: NSStatusItem, rootView: PopoverRootView) {
         super.init()
 
         // Opening and closing use the system animation. Once shown, turn
@@ -44,12 +33,10 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         popover.contentViewController = hosting
         popover.delegate = self
 
-        fallbackMenu.delegate = self
-
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(statusButtonClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: .leftMouseUp)
         }
     }
 
@@ -59,10 +46,6 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
     }
 
     @objc private func statusButtonClicked(_ sender: NSStatusBarButton) {
-        if NSApp.currentEvent?.type == .rightMouseUp {
-            showFallbackMenu()
-            return
-        }
         if popover.isShown {
             closePopover()
         } else {
@@ -113,12 +96,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         }
     }
 
-    /// Slide the behind-window material between the popover frame's own
-    /// background and our SwiftUI content. Subviews of the frame view
-    /// render above its built-in drawing, so the glass fully replaces
-    /// the default (mostly opaque) popover look while NSHostingController
-    /// keeps owning the sizing.
+    /// On older systems, insert the blur between the frame and SwiftUI content.
     private func installGlassBackground() {
+        if #available(macOS 26, *) { return }
         guard let contentView = popover.contentViewController?.view,
               let frameView = contentView.window?.contentView?.superview,
               glassView.superview !== frameView
@@ -135,21 +115,5 @@ final class StatusItemController: NSObject, NSPopoverDelegate, NSMenuDelegate {
         ) { [weak self] _ in
             self?.closePopover()
         }
-    }
-
-    /// Standard non-deprecated trick for a secondary menu on an
-    /// NSStatusItem: temporarily assign `menu` (which makes the next
-    /// click open it), synthesize that click, then detach again in
-    /// `menuDidClose` so subsequent left-clicks reach our action.
-    private func showFallbackMenu() {
-        closePopover()
-        statusItem.menu = fallbackMenu
-        statusItem.button?.performClick(nil)
-    }
-
-    // MARK: - NSMenuDelegate (fallback menu)
-
-    func menuDidClose(_ menu: NSMenu) {
-        statusItem.menu = nil
     }
 }

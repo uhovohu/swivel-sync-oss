@@ -2,10 +2,17 @@ import Foundation
 
 struct LocalLoginSelection: Codable {
     let id: String
-    let name: String
+    var name: String
     let kind: String
+    var hidden: Bool? = nil
+    var usageDisabled: Bool? = nil
 
     var email: String? { name.isEmpty || name == id ? nil : name }
+}
+
+struct LocalLoginDetails: Codable, Equatable {
+    var displayName: String?
+    var plan: String?
 }
 
 /// One entry per supported local login. All provider-specific acquisition and
@@ -14,6 +21,7 @@ struct LocalLogin: Identifiable, Sendable {
     let id: String
     let name: String
     let kind: String
+    var home: URL? = nil
     let isPresent: @Sendable () -> Bool
     let read: @Sendable () throws -> LocalOAuthCredential
 
@@ -21,8 +29,9 @@ struct LocalLogin: Identifiable, Sendable {
     static var registry: [LocalLogin] {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return agyHomes(in: SwivelDirMigration.agyHomesRoot(in: home)).map { name, dir in
-            agy(id: "agy:\(name)", name: "Antigravity CLI（agy-\(name)）",
-                AgyLoginSource(home: dir, keychain: HomeKeychainItem(home: dir)))
+            let source = AgyLoginSource(home: dir, keychain: HomeKeychainItem(home: dir))
+            return LocalLogin(id: "agy:\(name)", name: "Antigravity CLI（agy-\(name)）", kind: "antigravity",
+                              home: dir, isPresent: { source.isPresent() }, read: { try source.read() })
         }
     }
 
@@ -36,10 +45,10 @@ struct LocalLogin: Identifiable, Sendable {
             .sorted { $0.name < $1.name }
     }
 
-    private static func agy(id: String, name: String, _ source: AgyLoginSource) -> LocalLogin {
-        LocalLogin(id: id, name: name, kind: "antigravity",
-                   isPresent: { source.isPresent() },
-                   read: { try source.read() })
+    static func detect(_ logins: [LocalLogin]) -> [String: String?] {
+        Dictionary(uniqueKeysWithValues: logins.filter { $0.isPresent() }.map { login -> (String, String?) in
+            (login.id, (try? login.read())?.email)
+        })
     }
 
     /// The page's group title for a login kind.
@@ -51,8 +60,8 @@ protocol LocalCredentialSource: Sendable {
     func read() throws -> Data
 }
 
-/// agy's login for one home. Newer agy keeps it in a file under that home,
-/// older agy in the keychain item gemini/antigravity. The file wins; the
+/// agy's login for one home, from the token file or the keychain item
+/// gemini/antigravity-unified or gemini/antigravity. The file wins; the
 /// keychain is touched only when there's no file. A file that's there but
 /// won't parse is an error, never a reason to fall back.
 struct AgyLoginSource: Sendable {
@@ -73,7 +82,7 @@ struct AgyLoginSource: Sendable {
     }
 }
 
-/// Older agy's login in an account home's own keychain. agy reaches it through
+/// agy's login in an account home's own keychain. agy reaches it through
 /// `/usr/bin/security`, which follows $HOME, so Swivel does the same: the
 /// item trusts that tool, so reading it never prompts. The keychain's
 /// password is empty and macOS locks it on every restart, so each read
@@ -82,28 +91,28 @@ private struct HomeKeychainItem: LocalCredentialSource {
     let home: URL
 
     private func run(_ arguments: [String]) -> (status: Int32, output: Data) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = arguments
-        var environment = ProcessInfo.processInfo.environment
-        environment["HOME"] = home.path
-        process.environment = environment
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return (-1, Data()) }
-        let output = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return (process.terminationStatus, output)
+        guard let result = try? Subprocess.run(URL(fileURLWithPath: "/usr/bin/security"), arguments, home: home)
+        else { return (-1, Data()) }
+        return (result.status, result.output)
     }
 
     /// Exit status of `security` when the item is missing (errSecItemNotFound).
     private static let notFound: Int32 = 44
 
+    /// agy 1.5+ signs in through the unified flow and stores the login as
+    /// account antigravity-unified; older logins use account antigravity.
+    /// The unified item wins: a fresh sign-in leaves the old item stale.
+    private static let accounts = ["antigravity-unified", "antigravity"]
+
     private func security(_ extra: [String]) -> (status: Int32, output: Data) {
         let keychain = home.appendingPathComponent("Library/Keychains/login.keychain-db").path
         _ = run(["unlock-keychain", "-p", "", keychain])
-        return run(["find-generic-password", "-s", "gemini", "-a", "antigravity"] + extra + [keychain])
+        var result: (status: Int32, output: Data) = (Self.notFound, Data())
+        for account in Self.accounts {
+            result = run(["find-generic-password", "-s", "gemini", "-a", account] + extra + [keychain])
+            if result.status != Self.notFound { return result }
+        }
+        return result
     }
 
     func isPresent() -> Bool { security([]).status == 0 }
@@ -133,11 +142,14 @@ struct LocalOAuthCredential: Decodable, Sendable {
     let refreshToken: String
     let expiry: Date?
     var email: String? = nil
+    /// Unified sessions delegate renewal to agy.
+    var unified = false
 
-    /// agy wraps the Go oauth2 token: {"token": {...}, "id_token_email": "..."}.
+    /// agy wraps the Go oauth2 token: {"token": {...}, "id_token_email": "...", "unified": true}.
     private struct Envelope: Decodable {
         let token: LocalOAuthCredential
         let id_token_email: String?
+        let unified: Bool?
     }
 
     enum CodingKeys: String, CodingKey {
@@ -161,17 +173,14 @@ struct LocalOAuthCredential: Decodable, Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let text = try decoder.singleValueContainer().decode(String.self)
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions.insert(.withFractionalSeconds)
-            if let date = formatter.date(from: text) { return date }
-            formatter.formatOptions.remove(.withFractionalSeconds)
-            guard let date = formatter.date(from: text) else { throw LocalLoginError.invalidCredential }
+            guard let date = ISO8601.parse(text) else { throw LocalLoginError.invalidCredential }
             return date
         }
         var token: Self
         if let envelope = try? decoder.decode(Envelope.self, from: json) {
             token = envelope.token
             token.email = envelope.id_token_email?.trimmingCharacters(in: .whitespacesAndNewlines)
+            token.unified = envelope.unified ?? false
         } else if let plain = try? decoder.decode(Self.self, from: json) {
             token = plain
         } else {
@@ -188,18 +197,14 @@ extension LocalLogin {
     // Installed-app OAuth client constants, also published in CLIProxyAPI.
     private static let clientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
     private static let clientSecret = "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"
-
     func renew(_ refreshToken: String, _ client: CPAQuotaClient) async throws -> LocalAccessToken {
-        var form = URLComponents()
-        form.queryItems = [
-            URLQueryItem(name: "client_id", value: Self.clientID),
-            URLQueryItem(name: "client_secret", value: Self.clientSecret),
-            URLQueryItem(name: "grant_type", value: "refresh_token"),
-            URLQueryItem(name: "refresh_token", value: refreshToken)
-        ]
+        let form = CPAQuotaClient.formEncoded([
+            ("client_id", Self.clientID), ("client_secret", Self.clientSecret),
+            ("grant_type", "refresh_token"), ("refresh_token", refreshToken)
+        ])
         let reply = try await client.localRequest("POST", "https://oauth2.googleapis.com/token",
             headers: ["Content-Type": "application/x-www-form-urlencoded"],
-            body: form.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B"))
+            body: form)
         guard let token = reply["access_token"] as? String, !token.isEmpty,
               let seconds = reply["expires_in"] as? Double, seconds > 0 else {
             throw LocalLoginError.invalidRefresh

@@ -4,8 +4,8 @@ import CoreFoundation
 import os.log
 
 /// Live rate-limit utilization for one account, fetched from claude.ai.
-struct LiveUsage {
-    struct Window {
+struct LiveUsage: Equatable {
+    struct Window: Equatable {
         let utilization: Double    // 0.0–1.0
         let resetsAt: Date?
     }
@@ -89,13 +89,6 @@ final class LiveUsageClient {
         }
     }
 
-    /// Coerce a JSON number (Double or Int; `NSNull`/missing → nil).
-    private func numeric(_ any: Any?) -> Double? {
-        guard let n = any as? NSNumber,
-              CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
-        return n.doubleValue
-    }
-
     // MARK: - Response parsing
 
     /// Reject error payloads and unknown envelopes; unreadable fields stay empty.
@@ -109,7 +102,7 @@ final class LiveUsageClient {
         let extraUsage = json["extra_usage"] as? [String: Any]
         return .success(LiveUsage(
             fiveHour: window(json["five_hour"]), sevenDay: window(json["seven_day"]),
-            sevenDayFable: selectFable(json), overageActive: (numeric(extraUsage?["utilization"]) ?? 0) > 0,
+            sevenDayFable: selectFable(json), overageActive: (CPAQuotaClient.number(extraUsage?["utilization"] as? NSNumber) ?? 0) > 0,
             fetchedAt: Date()))
     }
 
@@ -138,19 +131,9 @@ final class LiveUsageClient {
     }
 
     private func window(_ any: Any?, percentKey: String = "utilization") -> LiveUsage.Window? {
-        guard let dict = any as? [String: Any], let rawUtil = numeric(dict[percentKey]) else { return nil }
-        let reset = (dict["resets_at"] as? String).flatMap(parseISO)
+        guard let dict = any as? [String: Any], let rawUtil = CPAQuotaClient.number(dict[percentKey] as? NSNumber) else { return nil }
+        let reset = (dict["resets_at"] as? String).flatMap(ISO8601.parse)
         return LiveUsage.Window(utilization: max(0, min(1, rawUtil / 100)), resetsAt: reset)
-    }
-
-    private let isoFractional: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    private let isoPlain = ISO8601DateFormatter()
-    private func parseISO(_ s: String) -> Date? {
-        isoFractional.date(from: s) ?? isoPlain.date(from: s)
     }
 
     // MARK: - Org resolution
@@ -339,14 +322,8 @@ final class LiveUsageClient {
     }
 
     private func sqliteOutput(db: String, query: String) -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-        p.arguments = ["-batch", "-list", "-separator", "|", db, query]
-        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        let output = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { return nil }
-        return String(data: output, encoding: .utf8)
+        guard let result = try? Subprocess.run(URL(fileURLWithPath: "/usr/bin/sqlite3"),
+            ["-batch", "-list", "-separator", "|", db, query]), result.status == 0 else { return nil }
+        return String(data: result.output, encoding: .utf8)
     }
 }
